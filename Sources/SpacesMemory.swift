@@ -6,6 +6,9 @@
 // Moving a window between Spaces has no public API, and the private one is
 // ignored on current macOS, so a move is done like a person would: hold the
 // window's title bar and press ⌃→ / ⌃← to carry it to the next Space.
+//
+// The decisions (which desktop is which, which window belongs where) live in
+// Core.swift; this file talks to the system and draws the panel.
 
 import AppKit
 import ApplicationServices
@@ -26,43 +29,35 @@ private func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePo
 enum Spaces {
     static let conn = CGSMainConnectionID()
 
-    /// Ordered desktop Space IDs on the main display (index 0 = Desktop 1), and the current one.
-    static func layout() -> (ids: [Int], current: Int) {
+    /// Desktops on the main display, in Mission Control order.
+    static func layout() -> Layout {
         let displays = CGSCopyManagedDisplaySpaces(conn).takeRetainedValue() as? [[String: Any]] ?? []
         let mainUUID = CFUUIDCreateString(nil, CGDisplayCreateUUIDFromDisplayID(CGMainDisplayID())?.takeRetainedValue()) as String? ?? ""
         let display = displays.first { ($0["Display Identifier"] as? String) == mainUUID }
             ?? displays.first { ($0["Display Identifier"] as? String) == "Main" }
             ?? displays.first ?? [:]
-        let spaces = display["Spaces"] as? [[String: Any]] ?? []
-        let ids = spaces.filter { ($0["type"] as? Int) == 0 }.compactMap { $0["ManagedSpaceID"] as? Int }
         let current = (display["Current Space"] as? [String: Any])?["ManagedSpaceID"] as? Int ?? 0
-        return (ids, current)
+        return Layout.parse(spaces: display["Spaces"] as? [[String: Any]] ?? [], current: current)
     }
 
-    /// 1-based desktop number of a window, or nil (other display, minimized, all-Spaces…).
-    static func index(of window: CGWindowID, in ids: [Int]) -> Int? {
+    /// Desktop number a window is on, or nil (other display, minimized, on all desktops…).
+    static func number(of window: CGWindowID, in layout: Layout) -> Int? {
         let s = CGSCopySpacesForWindows(conn, 0x7, [window] as CFArray).takeRetainedValue() as? [Int] ?? []
-        guard s.count == 1, let i = ids.firstIndex(of: s[0]) else { return nil }
-        return i + 1
+        guard s.count == 1 else { return nil }
+        return layout.number(ofSpace: s[0])
+    }
+
+    /// Windows on screen now, front to back.
+    static func onScreen() -> [Grab.OnScreen] {
+        let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        return infos.compactMap { i in
+            guard let n = i[kCGWindowNumber as String] as? Int, let layer = i[kCGWindowLayer as String] as? Int,
+                  let b = i[kCGWindowBounds as String] as? NSDictionary,
+                  let r = CGRect(dictionaryRepresentation: b) else { return nil }
+            return Grab.OnScreen(id: UInt32(n), layer: layer, bounds: r)
+        }
     }
 }
-
-// MARK: - Rules (saved to ~/.spaces-memory.json)
-
-struct Rule: Codable, Equatable {
-    var app: String        // bundle id
-    var appName: String
-    var title: String      // last known title; "*" = every window of the app
-    var space: Int         // 1-based desktop number
-}
-
-struct Store: Codable {
-    var rules: [Rule] = []
-    var names: [String: String] = [:]
-    var enforce = true
-}
-
-let savePath = NSHomeDirectory() + "/.spaces-memory.json"
 
 // MARK: - Windows
 
@@ -76,6 +71,7 @@ final class Win {
     init(id: CGWindowID, ax: AXUIElement, pid: pid_t, bundle: String, appName: String, title: String) {
         self.id = id; self.ax = ax; self.pid = pid; self.bundle = bundle; self.appName = appName; self.title = title
     }
+    var key: WinKey { WinKey(id: id, bundle: bundle, title: title) }
     var frame: CGRect? {
         var p: CFTypeRef?, s: CFTypeRef?
         guard AXUIElementCopyAttributeValue(ax, kAXPositionAttribute as CFString, &p) == .success,
@@ -85,6 +81,22 @@ final class Win {
         AXValueGetValue(s as! AXValue, .cgSize, &sz)
         return CGRect(origin: pt, size: sz)
     }
+    var target: MoveTarget {
+        MoveTarget(id: id, bundle: bundle, appName: appName, title: title, frame: { self.frame }, raise: {
+            NSRunningApplication(processIdentifier: self.pid)?.activate()
+            AXUIElementPerformAction(self.ax, kAXRaiseAction as CFString)
+        })
+    }
+}
+
+/// Anything that can be carried to another desktop (an app's window, or the self-test window).
+struct MoveTarget {
+    let id: CGWindowID
+    let bundle: String
+    let appName: String
+    let title: String
+    let frame: () -> CGRect?
+    let raise: () -> Void
 }
 
 private func axString(_ e: AXUIElement, _ attr: String) -> String? {
@@ -99,7 +111,7 @@ func readWindows() -> [CGWindowID: Win] {
     var out: [CGWindowID: Win] = [:]
     for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
         guard let bundle = app.bundleIdentifier, !ignoredApps.contains(bundle),
-              bundle != Bundle.main.bundleIdentifier else { continue }
+              app.processIdentifier != getpid() else { continue }
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
         var v: CFTypeRef?
         AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &v)
@@ -138,10 +150,30 @@ enum Input {
 
 func sleep(_ seconds: Double) async { try? await Task.sleep(nanoseconds: UInt64(seconds * 1e9)) }
 
+// MARK: - Log (~/Library/Logs/SpacesMemory.log)
+
+enum Log {
+    static let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Logs/SpacesMemory.log")
+    static let stamp: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime]; f.timeZone = .current; return f
+    }()
+
+    static func write(_ line: String) {
+        let text = "\(stamp.string(from: Date())) \(line)\n"
+        if let h = try? FileHandle(forWritingTo: url) {
+            h.seekToEndOfFile(); h.write(text.data(using: .utf8)!); try? h.close()
+        } else {
+            try? text.write(to: url, atomically: true, encoding: .utf8)
+        }
+    }
+}
+
+let savePath = NSHomeDirectory() + "/.spaces-memory.json"
+
 // MARK: - App
 
 @main
-final class App: NSObject, NSApplicationDelegate {
+final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     static func main() {
         // `SpacesMemory --render-overview out.png` draws the README image from sample data and exits.
         if let i = CommandLine.arguments.firstIndex(of: "--render-overview"), i + 1 < CommandLine.arguments.count {
@@ -155,41 +187,52 @@ final class App: NSObject, NSApplicationDelegate {
         app.run()
     }
 
-    var store = Store()
+    var mem = Memory()
     var statusItem: NSStatusItem!
-    /// Titles seen per window this session (filled in as you visit Spaces).
+    /// Titles seen per window this session (filled in as you visit desktops).
     var seen: [CGWindowID: Win] = [:]
-    /// Which rule a live window belongs to, so a rule follows its window when the title changes.
-    var bound: [CGWindowID: Int] = [:]
     var busy = false
     var observers: [pid_t: AXObserver] = [:]
     let model = Model()
     var popover: NSPopover!
+    var clickMonitor: Any?
+    var lastLayout: Layout?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         load()
+        let layout = Spaces.layout()
+        if mem.migrate(to: layout) { Log.write("migrated saved pins to desktop IDs") }
+        _ = mem.remember(layout)
+        save()
+        Log.write("started; desktops \(layout.summary)")
+        lastLayout = layout
+
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = "◫"
         statusItem.button?.target = self
         statusItem.button?.action = #selector(togglePanel)
         popover = NSPopover()
         popover.behavior = .transient
+        popover.delegate = self
         let host = NSHostingController(rootView: PanelView(model: model, app: self))
         host.sizingOptions = .preferredContentSize
         popover.contentViewController = host
 
         if !AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) {
-            NSLog("SpacesMemory: waiting for Accessibility permission")
+            Log.write("waiting for Accessibility permission")
         }
 
         let nc = NSWorkspace.shared.notificationCenter
         nc.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
+            if !self.busy { self.popover.performClose(nil) }
             self.refresh(); self.updateTitle()
-            if self.popover.isShown { self.reloadModel() }
         }
         nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] n in
             if let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication { self?.observe(app) }
+        }
+        NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.popover.performClose(nil)
         }
         NSWorkspace.shared.runningApplications.forEach(observe)
         Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.refresh() }
@@ -206,83 +249,68 @@ final class App: NSObject, NSApplicationDelegate {
     // MARK: persistence
 
     func load() {
-        if let d = FileManager.default.contents(atPath: savePath),
-           let s = try? JSONDecoder().decode(Store.self, from: d) { store = s }
+        guard let d = FileManager.default.contents(atPath: savePath) else { return }
+        do { mem = Memory(store: try Store.decode(d)) }
+        catch {
+            // Keep the unreadable file instead of overwriting it with an empty one.
+            let backup = savePath + ".unreadable"
+            try? FileManager.default.removeItem(atPath: backup)
+            try? FileManager.default.copyItem(atPath: savePath, toPath: backup)
+            Log.write("could not read \(savePath) (\(error)); copied it to \(backup)")
+        }
     }
 
     func save() {
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try? enc.encode(store).write(to: URL(fileURLWithPath: savePath))
+        try? mem.store.encoded().write(to: URL(fileURLWithPath: savePath), options: .atomic)
     }
 
     // MARK: tracking
 
-    /// Re-read visible windows, keep window→rule bindings, and keep each pinned
-    /// rule's title in step with its window, so after a restart (when apps
-    /// reopen with their last titles) the rule still recognizes it.
+    /// Re-read visible windows, keep window→pin bindings, and keep each pin's
+    /// title in step with its window, so after a restart (when apps reopen with
+    /// their last titles) the pin still recognizes it.
     func refresh() {
+        let layout = Spaces.layout()
+        if layout.desktops != lastLayout?.desktops {
+            Log.write("desktops changed: \(lastLayout?.summary ?? "?") → \(layout.summary)")
+            lastLayout = layout
+        }
         guard AXIsProcessTrusted() else { return }
         let live = readWindows()
         let infos = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
-        let aliveSet = Set(infos.compactMap { ($0[kCGWindowNumber as String] as? Int).map { CGWindowID($0) } })
-        seen = seen.filter { aliveSet.contains($0.key) }
-        bound = bound.filter { aliveSet.contains($0.key) }
+        let alive = Set(infos.compactMap { ($0[kCGWindowNumber as String] as? Int).map { UInt32($0) } })
+        seen = seen.filter { alive.contains($0.key) }
+        mem.prune(alive: alive)
         for (id, w) in live { seen[id] = w }
-
-        var changed = false
-        for (id, w) in seen {
-            if let i = bound[id], i < store.rules.count {
-                if store.rules[i].title != "*" && store.rules[i].title != w.title {
-                    store.rules[i].title = w.title; changed = true
-                }
-            } else if let i = matchRule(for: w, exact: true) {
-                bound[id] = i
-            }
-        }
+        var changed = mem.track(seen.values.map(\.key))
+        changed = mem.remember(layout) || changed
         if changed { save() }
-    }
-
-    func boundIDs(rule i: Int) -> Set<CGWindowID> { Set(bound.filter { $0.value == i }.keys) }
-
-    /// Index of the rule that owns this window. Exact title first; with
-    /// exact=false an app's leftover window can claim an unclaimed rule.
-    func matchRule(for w: Win, exact: Bool = false) -> Int? {
-        if let i = bound[w.id], i < store.rules.count { return i }
-        let rules = store.rules.enumerated()
-        let free = { (i: Int) in self.boundIDs(rule: i).isEmpty }
-        if let r = rules.first(where: { $0.element.app == w.bundle && $0.element.title == w.title && free($0.offset) }) {
-            return r.offset
-        }
-        if exact { return nil }
-        if let r = rules.first(where: { $0.element.app == w.bundle && $0.element.title == "*" }) { return r.offset }
-        return nil
     }
 
     // MARK: moving
 
-    func grabPoint(_ w: Win) -> CGPoint? {
-        guard let f = w.frame else { return nil }
-        switch w.bundle {
-        case "com.brave.Browser", "com.google.Chrome", "com.microsoft.edgemac", "company.thebrowser.Browser":
-            return CGPoint(x: f.maxX - 150, y: f.minY + 6)   // empty strip right of the tabs
-        case "com.microsoft.VSCode":
-            return CGPoint(x: f.minX + f.width * 0.22, y: f.minY + 12)
-        default:
-            return CGPoint(x: f.midX, y: f.minY + 12)
+    /// Carry a window on the current desktop to desktop `target`. You end up on `target`.
+    func carry(_ t: MoveTarget, to target: Int, reason: String) async -> Bool {
+        let layout = Spaces.layout()
+        func done(_ from: Int, _ result: String) {
+            Log.write(LogLine.move(reason: reason, app: t.appName, title: t.title, from: from, to: target, result: result))
         }
-    }
-
-    /// Carry a window on the current Space to desktop `target`. You end up on `target`.
-    func carry(_ w: Win, to target: Int) async -> Bool {
-        let (ids, cur) = Spaces.layout()
-        guard let from = ids.firstIndex(of: cur).map({ $0 + 1 }), target >= 1, target <= ids.count else { return false }
+        guard let from = layout.currentNumber, layout.contains(target) else {
+            done(0, "skipped, desktop \(target) not found"); return false
+        }
+        guard Spaces.number(of: t.id, in: layout) == from else {
+            done(from, "skipped, window is not on the current desktop"); return false
+        }
         if from == target { return true }
-        guard let p = grabPoint(w) else { return false }
 
-        NSRunningApplication(processIdentifier: w.pid)?.activate()
-        AXUIElementPerformAction(w.ax, kAXRaiseAction as CFString)
-        await sleep(0.3)
+        t.raise()
+        await sleep(0.35)
+        guard let f = t.frame() else { done(from, "skipped, no window frame"); return false }
+        let p = Grab.point(bundle: t.bundle, frame: f)
+        guard Grab.isSafe(t.id, at: p, in: Spaces.onScreen()) else {
+            done(from, "skipped, another window covers its title bar"); return false
+        }
+
         let mouseBack = CGEvent(source: nil)?.location ?? p
         Input.mouse(.leftMouseDown, p)
         await sleep(0.1)
@@ -296,12 +324,14 @@ final class App: NSObject, NSApplicationDelegate {
         Input.mouse(.leftMouseUp, CGPoint(x: p.x + 2, y: p.y))
         await sleep(0.2)
         CGWarpMouseCursorPosition(mouseBack)
-        return Spaces.index(of: w.id, in: Spaces.layout().ids) == target
+        let ok = Spaces.number(of: t.id, in: Spaces.layout()) == target
+        done(from, ok ? "ok" : "FAILED")
+        return ok
     }
 
     func go(to target: Int) async {
-        let (ids, cur) = Spaces.layout()
-        guard var at = ids.firstIndex(of: cur).map({ $0 + 1 }) else { return }
+        let layout = Spaces.layout()
+        guard var at = layout.currentNumber, layout.contains(target) else { return }
         while at != target {
             Input.ctrlArrow(right: target > at)
             at += target > at ? 1 : -1
@@ -312,45 +342,47 @@ final class App: NSObject, NSApplicationDelegate {
 
     // MARK: restore
 
-    /// Walk each desktop; anything that belongs elsewhere gets carried there.
     @objc func restoreNow() { restore(manual: true) }
 
+    /// Visit each desktop that has a window to move, and carry those windows to their desktops.
     func restore(manual: Bool = false) {
         guard !busy, AXIsProcessTrusted() else { return }
         busy = true
+        popover.performClose(nil)
+        Log.write("restore (\(manual ? "button" : "after login"))")
         Task { @MainActor in
-            let (ids, cur) = Spaces.layout()
-            let start = (ids.firstIndex(of: cur) ?? 0) + 1
+            let layout = Spaces.layout()
+            let start = layout.currentNumber ?? 1
             var moved = 0, failed = 0
-            for d in 1...max(ids.count, 1) {
-                // Skip desktops with nothing to move (no need to visit them).
-                let here = { () -> [(Win, Int)] in
-                    let ids = Spaces.layout().ids
-                    return readWindows().values.compactMap { w in
-                        guard Spaces.index(of: w.id, in: ids) == d, let i = self.matchRule(for: w) else { return nil }
-                        let target = self.store.rules[i].space
-                        if self.store.rules[i].title != "*" { self.bound[w.id] = i }
-                        return target != d ? (w, target) : nil
-                    }
+            for d in 1...max(layout.count, 1) {
+                let movesHere = { () -> [(Win, Move)] in
+                    let layout = Spaces.layout()
+                    let wins = readWindows()
+                    let here = wins.values.compactMap { w in Spaces.number(of: w.id, in: layout) == d ? (w.key, d) : nil }
+                    return self.mem.plan(here, in: layout).compactMap { m in wins[m.window.id].map { ($0, m) } }
                 }
-                if here().isEmpty { continue }
+                if movesHere().isEmpty { continue }
                 await go(to: d)
-                for (w, target) in here() {
-                    if await carry(w, to: target) { moved += 1 } else { failed += 1 }
+                for (w, m) in movesHere() {
+                    if await carry(w.target, to: m.to, reason: "restore") { moved += 1 } else { failed += 1 }
                     await go(to: d)
                 }
             }
             await go(to: start)
             busy = false
             refresh()
-            if manual || failed > 0 { notify(moved + failed == 0 ? "Everything is already in place." : "Moved \(moved) window(s)" + (failed > 0 ? ", \(failed) failed." : ".")) }
+            if manual || failed > 0 {
+                notify(moved + failed == 0 ? "Everything is already in place."
+                       : "Moved \(moved) window(s)" + (failed > 0 ? ", \(failed) could not be moved (see the log)." : "."))
+            }
         }
     }
 
     // MARK: enforce (new windows)
 
     func observe(_ app: NSRunningApplication) {
-        guard app.activationPolicy == .regular, observers[app.processIdentifier] == nil else { return }
+        guard app.activationPolicy == .regular, app.processIdentifier != getpid(),
+              observers[app.processIdentifier] == nil else { return }
         let pid = app.processIdentifier
         var obs: AXObserver?
         let cb: AXObserverCallback = { _, element, _, refcon in
@@ -365,17 +397,16 @@ final class App: NSObject, NSApplicationDelegate {
     }
 
     func windowCreated(_ element: AXUIElement) {
-        guard store.enforce, !busy else { return }
+        guard mem.store.enforce, !busy else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [self] in   // let the title settle
             var id: CGWindowID = 0
-            guard !busy, _AXUIElementGetWindow(element, &id) == .success,
-                  let w = readWindows()[id], let i = matchRule(for: w) else { return }
-            let target = store.rules[i].space
-            guard let now = Spaces.index(of: id, in: Spaces.layout().ids), now != target else { return }
-            if store.rules[i].title != "*" { bound[id] = i }
+            guard !busy, _AXUIElementGetWindow(element, &id) == .success, let w = readWindows()[id] else { return }
+            let layout = Spaces.layout()
+            guard let now = Spaces.number(of: id, in: layout),
+                  let move = mem.plan([(w.key, now)], in: layout).first else { return }
             busy = true
             Task { @MainActor in
-                _ = await carry(w, to: target)
+                _ = await carry(w.target, to: move.to, reason: "new window")
                 busy = false
             }
         }
@@ -383,30 +414,30 @@ final class App: NSObject, NSApplicationDelegate {
 
     // MARK: panel data
 
-    func desktopName(_ d: Int) -> String { store.names[String(d)] ?? "Desktop \(d)" }
+    func desktopName(_ d: Int) -> String { mem.name(of: d, in: Spaces.layout()) ?? "Desktop \(d)" }
 
     func updateTitle() {
-        let (ids, cur) = Spaces.layout()
-        guard let i = ids.firstIndex(of: cur) else { statusItem.button?.title = "◫"; return }
-        statusItem.button?.title = "◫ " + (store.names[String(i + 1)] ?? "\(i + 1)")
+        let layout = Spaces.layout()
+        guard let n = layout.currentNumber else { statusItem.button?.title = "◫"; return }
+        statusItem.button?.title = "◫ " + (mem.name(of: n, in: layout) ?? "\(n)")
     }
 
     /// Rebuild what the panel shows: every desktop with its windows.
     func reloadModel() {
         model.trusted = AXIsProcessTrusted()
-        model.enforce = store.enforce
+        model.enforce = mem.store.enforce
         model.loginEnabled = SMAppService.mainApp.status == .enabled
         updateTitle()
         guard model.trusted else { model.sections = []; return }
         refresh()
-        let (ids, current) = Spaces.layout()
-        // The window server lists every window on every Space (without titles); titles come from `seen`.
+        let layout = Spaces.layout()
+        // The window server lists every window on every desktop (without titles); titles come from `seen`.
         let all = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         var bySpace: [Int: [Win]] = [:]
         var unread: [Int: Set<String>] = [:]
         for info in all where (info[kCGWindowLayer as String] as? Int) == 0 {
             guard let n = info[kCGWindowNumber as String] as? Int,
-                  let d = Spaces.index(of: CGWindowID(n), in: ids) else { continue }
+                  let d = Spaces.number(of: CGWindowID(n), in: layout) else { continue }
             if let w = seen[CGWindowID(n)] { bySpace[d, default: []].append(w) }
             else if let b = info[kCGWindowBounds as String] as? [String: Double], (b["Height"] ?? 0) > 150,
                     let owner = info[kCGWindowOwnerName as String] as? String,
@@ -417,32 +448,46 @@ final class App: NSObject, NSApplicationDelegate {
             }
         }
 
+        let rules = mem.store.rules
+        let ruleDesktop = rules.map { mem.number(for: $0, in: layout) }
         var sections: [DesktopSection] = []
-        for d in 1...max(ids.count, 1) {
+        for d in 1...max(layout.count, 1) {
             var rows: [WinRow] = []
             var shown = Set<Int>()
-            for (i, r) in store.rules.enumerated() where r.space == d && r.title == "*" {
+            for (i, r) in rules.enumerated() where ruleDesktop[i] == d && r.isAppWide {
                 rows.append(WinRow(id: "app-\(i)", windowID: nil, ruleIndex: i, bundle: r.app, appName: r.appName,
                                    title: "All \(r.appName) windows", pinned: true, note: nil, kind: .appRule))
             }
             for w in (bySpace[d] ?? []).sorted(by: { ($0.appName, $0.title) < ($1.appName, $1.title) }) {
-                let i = bound[w.id]
+                let i = mem.bound[w.id]
                 if let i { shown.insert(i) }
                 var note: String?
-                if let i, store.rules[i].space != d { note = "→ \(desktopName(store.rules[i].space))" }
-                else if i == nil, let a = store.rules.first(where: { $0.app == w.bundle && $0.title == "*" }), a.space != d {
-                    note = "→ \(desktopName(a.space))"
+                if let i, let rd = ruleDesktop[i], rd != d { note = "→ \(desktopName(rd))" }
+                else if i == nil, let a = rules.indices.first(where: { rules[$0].app == w.bundle && rules[$0].isAppWide }),
+                        let ad = ruleDesktop[a], ad != d {
+                    note = "→ \(desktopName(ad))"
                 }
                 rows.append(WinRow(id: "w-\(w.id)", windowID: w.id, ruleIndex: i, bundle: w.bundle, appName: w.appName,
                                    title: w.title, pinned: i != nil, note: note, kind: .window))
             }
-            for (i, r) in store.rules.enumerated()
-            where r.space == d && r.title != "*" && !shown.contains(i) && boundIDs(rule: i).isEmpty {
+            for (i, r) in rules.enumerated()
+            where ruleDesktop[i] == d && !r.isAppWide && !shown.contains(i) && mem.boundIDs(rule: i).isEmpty {
                 rows.append(WinRow(id: "r-\(i)", windowID: nil, ruleIndex: i, bundle: r.app, appName: r.appName,
                                    title: r.title, pinned: true, note: "not open", kind: .missing))
             }
-            sections.append(DesktopSection(id: d, name: store.names[String(d)], isCurrent: ids[d - 1] == current,
+            sections.append(DesktopSection(id: d, name: mem.name(of: d, in: layout),
+                                           isCurrent: layout.currentNumber == d,
                                            rows: rows, unreadApps: (unread[d] ?? []).sorted()))
+        }
+        // Pins whose desktop was removed: listed so they can be forgotten or moved.
+        let orphans = rules.indices.filter { ruleDesktop[$0] == nil }.map { i in
+            WinRow(id: "o-\(i)", windowID: nil, ruleIndex: i, bundle: rules[i].app, appName: rules[i].appName,
+                   title: rules[i].isAppWide ? "All \(rules[i].appName) windows" : rules[i].title,
+                   pinned: true, note: "desktop removed", kind: .missing)
+        }
+        if !orphans.isEmpty {
+            sections.append(DesktopSection(id: 0, name: "Desktop no longer exists", isCurrent: false,
+                                           rows: orphans, unreadApps: []))
         }
         model.sections = sections
     }
@@ -450,68 +495,50 @@ final class App: NSObject, NSApplicationDelegate {
     // MARK: actions (called from the panel)
 
     func togglePin(_ row: WinRow, desktop d: Int, wholeApp: Bool) {
+        let layout = Spaces.layout()
         if wholeApp {
-            if let i = store.rules.firstIndex(where: { $0.app == row.bundle && $0.title == "*" }) {
-                if store.rules[i].space == d { removeRule(at: i) } else { store.rules[i].space = d }
-            } else {
-                store.rules.append(Rule(app: row.bundle, appName: row.appName, title: "*", space: d))
-            }
+            mem.toggleApp(row.bundle, appName: row.appName, on: d, in: layout)
         } else if let i = row.ruleIndex {
-            removeRule(at: i)
+            mem.remove(at: i)
         } else if let id = row.windowID {
-            store.rules.append(Rule(app: row.bundle, appName: row.appName, title: row.title, space: d))
-            bound[id] = store.rules.count - 1
+            mem.pin(WinKey(id: id, bundle: row.bundle, title: row.title), appName: row.appName, to: d, in: layout)
         }
         save(); reloadModel()
     }
 
-    func removeRule(at i: Int) {
-        store.rules.remove(at: i)
-        bound = bound.compactMapValues { $0 == i ? nil : ($0 > i ? $0 - 1 : $0) }
-    }
-
     func rename(_ d: Int, _ name: String) {
-        let t = name.trimmingCharacters(in: .whitespaces)
-        store.names[String(d)] = t.isEmpty ? nil : t
+        mem.rename(d, to: name, in: Spaces.layout())
         save(); reloadModel()
     }
 
     /// Dragged (or "Move to") a window onto another desktop: remember it there and carry it over.
     func move(_ id: CGWindowID, to target: Int) {
         guard !busy, let w = seen[id] else { return }
-        if let i = bound[id] { store.rules[i].space = target }
-        else {
-            store.rules.append(Rule(app: w.bundle, appName: w.appName, title: w.title, space: target))
-            bound[id] = store.rules.count - 1
-        }
+        let layout = Spaces.layout()
+        mem.pin(w.key, appName: w.appName, to: target, in: layout)
         save()
         popover.performClose(nil)
         busy = true
         Task { @MainActor in
-            let (ids, cur) = Spaces.layout()
-            let start = (ids.firstIndex(of: cur) ?? 0) + 1
+            let start = layout.currentNumber ?? 1
             var ok = true
-            if let from = Spaces.index(of: id, in: ids), from != target {
+            if let from = Spaces.number(of: id, in: layout), from != target {
                 await go(to: from)
-                ok = await carry(w, to: target)
+                ok = await carry(w.target, to: target, reason: "dragged in panel")
                 await go(to: start)
             }
             busy = false
             refresh(); updateTitle()
-            if !ok { notify("Couldn't move \(w.appName) to \(desktopName(target)). It is still remembered there; try Restore.") }
+            if !ok { notify("Couldn't move \(w.appName) to \(desktopName(target)). It is still pinned there; Restore will try again. Details are in the log.") }
         }
     }
 
     func pinAll() {
         refresh()
-        let ids = Spaces.layout().ids
+        let layout = Spaces.layout()
         for (id, w) in seen {
-            guard let d = Spaces.index(of: id, in: ids) else { continue }
-            if let i = bound[id] { store.rules[i].space = d }
-            else {
-                store.rules.append(Rule(app: w.bundle, appName: w.appName, title: w.title, space: d))
-                bound[id] = store.rules.count - 1
-            }
+            guard let d = Spaces.number(of: id, in: layout) else { continue }
+            mem.pin(w.key, appName: w.appName, to: d, in: layout)
         }
         save(); reloadModel()
     }
@@ -529,7 +556,7 @@ final class App: NSObject, NSApplicationDelegate {
         }
     }
 
-    func setEnforce(_ on: Bool) { store.enforce = on; save(); reloadModel() }
+    func setEnforce(_ on: Bool) { mem.store.enforce = on; save(); reloadModel() }
 
     func setLogin(_ on: Bool) {
         do { if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } }
@@ -562,6 +589,12 @@ final class App: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.open(URL(fileURLWithPath: savePath))
     }
 
+    func openLog() {
+        popover.performClose(nil)
+        if !FileManager.default.fileExists(atPath: Log.url.path) { Log.write("log created") }
+        NSWorkspace.shared.open(Log.url)
+    }
+
     func openAXSettings() {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
     }
@@ -576,6 +609,61 @@ final class App: NSObject, NSApplicationDelegate {
         alert.runModal()
     }
 
+    // MARK: self-test (checks moving works on this Mac, using a window of its own)
+
+    func selfTest() {
+        popover.performClose(nil)
+        guard !busy, AXIsProcessTrusted() else { return }
+        let layout = Spaces.layout()
+        guard let start = layout.currentNumber, layout.count >= 2 else {
+            notify("The self-test needs at least two desktops."); return
+        }
+        busy = true
+        let other = start < layout.count ? start + 1 : start - 1
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 120),
+                           styleMask: [.titled], backing: .buffered, defer: false)
+        win.title = "Spaces Memory self-test"
+        win.isReleasedWhenClosed = false
+        win.contentView = NSHostingView(rootView:
+            Text("Testing window moves… please don't touch the mouse or keyboard.")
+                .padding(20).frame(width: 420, height: 120))
+        win.center()
+        NSApp.activate()
+        win.makeKeyAndOrderFront(nil)
+
+        let target = MoveTarget(
+            id: CGWindowID(win.windowNumber), bundle: Bundle.main.bundleIdentifier ?? "local.spaces-memory",
+            appName: "Spaces Memory", title: win.title,
+            frame: {
+                // AppKit frames start bottom-left of the main screen; the window server's start top-left.
+                let h = NSScreen.screens.first?.frame.height ?? 0
+                return CGRect(x: win.frame.minX, y: h - win.frame.maxY, width: win.frame.width, height: win.frame.height)
+            },
+            raise: { NSApp.activate(); win.makeKeyAndOrderFront(nil) })
+
+        Log.write("self-test started on desktop \(start) of \(layout.count)")
+        Task { @MainActor in
+            await sleep(0.6)
+            var lines = ["Desktops found: \(layout.count). You were on \(start)."]
+            let there = await carry(target, to: other, reason: "self-test")
+            lines.append("Carry a window to desktop \(other): " + (there ? "passed" : "FAILED"))
+            var back = false
+            if there { back = await carry(target, to: start, reason: "self-test") }
+            lines.append("Carry it back to desktop \(start): " + (there ? (back ? "passed" : "FAILED") : "not run"))
+            win.orderOut(nil)
+            await go(to: other)
+            let switched = Spaces.layout().currentNumber == other
+            await go(to: start)
+            let returned = Spaces.layout().currentNumber == start
+            lines.append("Switch desktops with ⌃→ / ⌃←: " + (switched && returned ? "passed" : "FAILED"))
+            let passed = there && back && switched && returned
+            Log.write("self-test " + (passed ? "passed" : "FAILED") + ": " + lines.joined(separator: " | "))
+            busy = false
+            notify((passed ? "Self-test passed.\n\n" : "Self-test found a problem.\n\n") + lines.joined(separator: "\n")
+                   + (passed ? "" : "\n\nIf switching failed, check that \"Move left/right a space\" is on in Keyboard Shortcuts → Mission Control."))
+        }
+    }
+
     // MARK: popover
 
     @objc func togglePanel() {
@@ -585,6 +673,18 @@ final class App: NSObject, NSApplicationDelegate {
             popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
             NSApp.activate()
         }
+    }
+
+    // A menu bar app's popover doesn't always close when you click another app
+    // or the desktop, so close it on any click outside the app.
+    func popoverDidShow(_ notification: Notification) {
+        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
+            self?.popover.performClose(nil)
+        }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        if let m = clickMonitor { NSEvent.removeMonitor(m); clickMonitor = nil }
     }
 }
 
@@ -664,7 +764,7 @@ struct PanelView: View {
     func section(_ s: DesktopSection) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
-                Text("\(s.id)").font(.system(size: 11, weight: .semibold).monospacedDigit())
+                Text(s.id == 0 ? "–" : "\(s.id)").font(.system(size: 11, weight: .semibold).monospacedDigit())
                     .foregroundStyle(.secondary).frame(width: 14)
                 if editing == s.id {
                     TextField("Desktop \(s.id)", text: $draft)
@@ -682,8 +782,8 @@ struct PanelView: View {
                         if s.isCurrent { Text("you are here").font(.system(size: 10)).foregroundStyle(.secondary) }
                     }
                     .contentShape(Rectangle())
-                    .onTapGesture { app.goTo(s.id) }
-                    .help(s.isCurrent ? "You are on this desktop" : "Go to this desktop")
+                    .onTapGesture { if s.id != 0 { app.goTo(s.id) } }
+                    .help(s.id == 0 ? "Pins for a desktop that was removed" : s.isCurrent ? "You are on this desktop" : "Go to this desktop")
                 }
                 Button {
                     if editing == s.id { app.rename(s.id, draft); editing = nil }
@@ -694,6 +794,8 @@ struct PanelView: View {
                 }
                 .buttonStyle(.plain)
                 .help(editing == s.id ? "Save name" : "Rename this desktop")
+                .opacity(s.id == 0 ? 0 : 1)
+                .disabled(s.id == 0)
             }
             .background(RoundedRectangle(cornerRadius: 4)
                 .fill(hovered == s.id && editing != s.id ? Color.primary.opacity(0.07) : Color.clear))
@@ -714,11 +816,11 @@ struct PanelView: View {
         .background(RoundedRectangle(cornerRadius: 6)
             .fill(dropTarget == s.id ? Color.accentColor.opacity(0.18) : Color.clear))
         .dropDestination(for: String.self) { items, _ in
-            guard let first = items.first, let id = UInt32(first) else { return false }
+            guard s.id != 0, let first = items.first, let id = UInt32(first) else { return false }
             app.move(CGWindowID(id), to: s.id)
             return true
         } isTargeted: { on in
-            if on { dropTarget = s.id } else if dropTarget == s.id { dropTarget = nil }
+            if on && s.id != 0 { dropTarget = s.id } else if dropTarget == s.id { dropTarget = nil }
         }
     }
 
@@ -750,7 +852,7 @@ struct PanelView: View {
         .contentShape(Rectangle())
         .contextMenu {
             if let id = r.windowID {
-                ForEach(model.sections.filter { $0.id != s.id }) { other in
+                ForEach(model.sections.filter { $0.id != s.id && $0.id != 0 }) { other in
                     Button("Move to \(other.name ?? "Desktop \(other.id)")") { app.move(id, to: other.id) }
                 }
                 Divider()
@@ -787,7 +889,9 @@ struct PanelView: View {
                 Divider()
                 Button("Keep every open window where it is now") { app.pinAll() }
                 Button("Stop macOS from shuffling Spaces…") { app.fixSettings() }
+                Button("Run self-test…") { app.selfTest() }
                 Button("Edit rules file") { app.editRules() }
+                Button("Open log") { app.openLog() }
                 Divider()
                 Button("Quit Spaces Memory") { NSApp.terminate(nil) }
             } label: {

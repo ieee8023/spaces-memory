@@ -6,7 +6,7 @@ A small macOS menu bar app that remembers which windows live on which desktop (S
 
 When you restart a Mac, apps reopen their windows, but not always on the desktop where they were. All the VS Code windows land on one desktop, browser windows end up on the wrong ones, and the desktops you set up for separate work get mixed together. Spaces Memory keeps track of where each window belongs and moves it back.
 
-It is one Swift file. It uses only Apple's own frameworks, with no Hammerspoon, yabai or other dependencies, and you don't need to turn off System Integrity Protection.
+It is a small Swift app that uses only Apple's own frameworks, with no Hammerspoon, yabai or other dependencies, and you don't need to turn off System Integrity Protection.
 
 ## What it does
 
@@ -15,10 +15,12 @@ It is one Swift file. It uses only Apple's own frameworks, with no Hammerspoon, 
 - **Moves a window.** Drag a window onto another desktop in the panel, or right-click it and choose **Move to…**. The window is carried there and pinned there.
 - **Restores your layout after a restart.** After you log in, it moves pinned windows back to their desktops (about 45 seconds after login and again at 2 minutes, while apps finish reopening). You can also click **Restore layout** at any time.
 - **Keeps new windows where they belong.** When a pinned app opens a new window on the wrong desktop, it is moved to its desktop.
-- **Names desktops.** Click the pencil next to a desktop to rename it. Click the name itself to go to that desktop.
+- **Names desktops.** Click the pencil next to a desktop to rename it. Click the name itself to go to that desktop. Names and pins stay with their desktop when you add, remove or reorder desktops.
 - **Turns off the settings that shuffle Spaces.** ⚙ → *Stop macOS from shuffling Spaces…* turns off "Automatically rearrange Spaces based on most recent use" and "When switching to an application, switch to a Space with open windows" (it asks first).
 
-In the panel, an orange **→ Name** means a window is pinned to a different desktop than the one it is on. Greyed-out **not open** rows are pinned windows that aren't open right now.
+- **Checks itself.** ⚙ → *Run self-test…* carries a window of its own to the next desktop and back, to confirm moving works on your Mac. Every move the app makes is written to a log (⚙ → *Open log*).
+
+In the panel, an orange **→ Name** means a window is pinned to a different desktop than the one it is on. Greyed-out **not open** rows are pinned windows that aren't open right now. Pins for a desktop you deleted are listed under *Desktop no longer exists*, where you can forget them.
 
 ## Install
 
@@ -31,13 +33,14 @@ cd spaces-memory
 open ~/Applications/SpacesMemory.app
 ```
 
-`build.sh` compiles the app into `build/SpacesMemory.app` and copies it to `~/Applications`.
+`build.sh` runs the tests, compiles the app into `build/SpacesMemory.app` and copies it to `~/Applications`. To run only the tests: `./build.sh test`.
 
 The first time it runs, macOS asks you to allow **SpacesMemory** in System Settings → Privacy & Security → **Accessibility**. Then:
 
 1. Visit each desktop once, so the app can read its window titles.
 2. Check the windows you want to keep in place, or use ⚙ → *Keep every open window where it is now*.
 3. Turn on ⚙ → *Open at login* so your layout is restored after a restart.
+4. Optionally run ⚙ → *Run self-test…* to check that windows can be moved on your Mac.
 
 Each rebuild needs the Accessibility permission again (the app is signed locally, so macOS treats every build as a new app). Turn SpacesMemory off and on in the Accessibility list, or remove it and add it back.
 
@@ -52,42 +55,48 @@ Spaces Memory needs only **Accessibility**. It does not use Screen Recording, In
 
 ## How it works
 
+- **Desktops are remembered by their ID**, the UUID macOS keeps for each desktop in its Spaces settings, not by their position. Adding, removing or reordering desktops doesn't mix up pins or names. If none of the saved IDs exist any more (for example on another Mac), pins fall back to desktop numbers.
 - **Which desktop a window is on** comes from the window server (read-only SkyLight calls), which works for every desktop and needs no permission.
 - **Window titles** come from the Accessibility API. macOS only shows a desktop's windows to apps once you have visited that desktop, so the panel lists apps on unvisited desktops as "Also open: …" until you visit.
 - **Recognizing windows after a restart:** window IDs change on every restart, so each pin stores the app and the window's title. While the app runs, a pin follows its window as the title changes (for example, as you switch browser tabs). Apps reopen with their last titles, so the pins match again after a restart. A pin for a whole app matches any of its windows.
-- **Moving a window:** macOS has no public way to move a window to another desktop, and the private one is ignored on current macOS. So Spaces Memory does what you would do by hand: it holds the window's title bar and presses ⌃→ or ⌃← until it reaches the right desktop. You will see the screen switch desktops while it works.
+- **Moving a window:** macOS has no public way to move a window to another desktop, and the private one is ignored on current macOS. So Spaces Memory does what you would do by hand: it holds the window's title bar and presses ⌃→ or ⌃← until it reaches the right desktop. You will see the screen switch desktops while it works. Before pressing, it checks that the window itself is under the pointer, so it never picks up a window that is covering it.
+- **Log:** every move, skipped move and change to your desktops is written to `~/Library/Logs/SpacesMemory.log`.
 
 Pins and desktop names are saved in `~/.spaces-memory.json`, which you can edit (⚙ → *Edit rules file*):
 
 ```json
 {
   "enforce" : true,
-  "names" : { "1" : "Focus", "2" : "Research" },
+  "desktopNames" : { "main" : "Focus", "93BB6003-79ED-4630-9AD3-D7DD406BACF8" : "Research" },
+  "knownDesktops" : [ "93BB6003-79ED-4630-9AD3-D7DD406BACF8" ],
   "rules" : [
-    { "app" : "com.apple.Terminal", "appName" : "Terminal", "space" : 1, "title" : "*" },
-    { "app" : "com.microsoft.VSCode", "appName" : "Code", "space" : 1, "title" : "SpacesMemory.swift — spaces-memory" }
+    { "app" : "com.apple.Terminal", "appName" : "Terminal", "desktop" : "main", "space" : 1, "title" : "*" },
+    { "app" : "com.microsoft.VSCode", "appName" : "Code", "desktop" : "main", "space" : 1,
+      "title" : "SpacesMemory.swift — spaces-memory" }
   ]
 }
 ```
 
-`"title": "*"` pins every window of the app.
+`"title": "*"` pins every window of the app. `desktop` is the desktop's ID (`main` for the first desktop); `space` is its number when last seen.
 
 ## Limitations
 
 - Only desktops on the main display are managed.
 - Moving uses ⌃← / ⌃→ ("Move left/right a space" in System Settings → Keyboard → Keyboard Shortcuts → Mission Control). Those shortcuts must stay turned on.
-- Moving a window grabs its title bar. Apps with unusual title bars may need the grab point adjusted in `grabPoint` in `SpacesMemory.swift`. Browsers are grabbed in the empty area to the right of the tabs, so a window with tabs all the way across may not move.
+- Moving a window grabs its title bar. Apps with unusual title bars may need the grab point adjusted in `Grab.point` in `Sources/Core.swift`. Browsers are grabbed in the empty area to the right of the tabs, so a window with tabs all the way across may not move.
 - Full-screen windows and windows set to appear on all desktops are left alone.
 - Two windows of the same app with exactly the same title can't be told apart after a restart.
 
 ## Uninstall
 
-Quit from ⚙ → *Quit Spaces Memory*, then delete `~/Applications/SpacesMemory.app` and `~/.spaces-memory.json`, and remove SpacesMemory from the Accessibility list.
+Quit from ⚙ → *Quit Spaces Memory*, then delete `~/Applications/SpacesMemory.app`, `~/.spaces-memory.json` and `~/Library/Logs/SpacesMemory.log`, and remove SpacesMemory from the Accessibility list.
 
 ## Files
 
-- `SpacesMemory.swift`: the whole app.
-- `build.sh`: builds and installs the app.
+- `Sources/Core.swift`: the logic: which desktop is which, pins, matching windows to pins, planning moves.
+- `Sources/SpacesMemory.swift`: the app: reading and moving windows, the menu bar panel.
+- `Tests/CoreTests.swift`: tests for the logic, run by every build (no test framework needed).
+- `build.sh`: runs the tests, then builds and installs the app.
 - `docs/overview.png`: the image above, drawn from the app's own panel with sample data (`SpacesMemory --render-overview docs/overview.png`).
 
 ## License
