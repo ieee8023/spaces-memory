@@ -26,25 +26,86 @@ private let CGSCopySpacesForWindows = sym("CGSCopySpacesForWindows", (@conventio
 @_silgen_name("_AXUIElementGetWindow")
 private func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePointer<CGWindowID>) -> AXError
 
+/// A display and its desktops.
+struct Display {
+    let id: String        // display UUID, or "Main" when all displays share one set of desktops
+    let name: String
+    let isMain: Bool
+    let frame: CGRect     // global coordinates, origin top-left
+    let visible: CGRect   // the same without the menu bar and the Dock
+    let layout: Layout    // its desktops; `elsewhere` holds the other displays' desktops
+}
+
+/// One desktop on one display.
+struct Place: Equatable {
+    let display: String
+    let spaceID: Int
+    let number: Int       // position on its display, from 1
+    let key: String
+}
+
+private func uuid(of display: CGDirectDisplayID) -> String {
+    CGDisplayCreateUUIDFromDisplayID(display).map { CFUUIDCreateString(nil, $0.takeRetainedValue()) as String } ?? ""
+}
+
 enum Spaces {
     static let conn = CGSMainConnectionID()
 
-    /// Desktops on the main display, in Mission Control order.
-    static func layout() -> Layout {
-        let displays = CGSCopyManagedDisplaySpaces(conn).takeRetainedValue() as? [[String: Any]] ?? []
-        let mainUUID = CFUUIDCreateString(nil, CGDisplayCreateUUIDFromDisplayID(CGMainDisplayID())?.takeRetainedValue()) as String? ?? ""
-        let display = displays.first { ($0["Display Identifier"] as? String) == mainUUID }
-            ?? displays.first { ($0["Display Identifier"] as? String) == "Main" }
-            ?? displays.first ?? [:]
-        let current = (display["Current Space"] as? [String: Any])?["ManagedSpaceID"] as? Int ?? 0
-        return Layout.parse(spaces: display["Spaces"] as? [[String: Any]] ?? [], current: current)
+    /// Every display with its desktops in Mission Control order, the main display first.
+    static func displays() -> [Display] {
+        let entries = CGSCopyManagedDisplaySpaces(conn).takeRetainedValue() as? [[String: Any]] ?? []
+        let mainUUID = uuid(of: CGMainDisplayID())
+        let topHeight = NSScreen.screens.first?.frame.height ?? 0
+        var screens: [String: NSScreen] = [:]
+        for s in NSScreen.screens {
+            if let n = s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID { screens[uuid(of: n)] = s }
+        }
+        var parsed: [(id: String, layout: Layout)] = entries.map { e in
+            let current = (e["Current Space"] as? [String: Any])?["ManagedSpaceID"] as? Int ?? 0
+            return ((e["Display Identifier"] as? String) ?? "", Layout.parse(spaces: e["Spaces"] as? [[String: Any]] ?? [], current: current))
+        }
+        let mainIndex = parsed.firstIndex { $0.id == mainUUID } ?? parsed.firstIndex { $0.id == "Main" } ?? 0
+        if parsed.indices.contains(mainIndex) { parsed.insert(parsed.remove(at: mainIndex), at: 0) }
+        let allKeys = parsed.map { Set($0.layout.desktops.map(\.key)) }
+        return parsed.enumerated().map { i, p in
+            var layout = p.layout
+            layout.elsewhere = allKeys.enumerated().filter { $0.offset != i }.reduce(into: Set()) { $0.formUnion($1.element) }
+            let screen = screens[p.id] ?? (i == 0 ? NSScreen.screens.first : nil)
+            let frame = screen.map { s in CGRect(x: s.frame.minX, y: topHeight - s.frame.maxY, width: s.frame.width, height: s.frame.height) } ?? .zero
+            let visible = screen.map { s in CGRect(x: s.visibleFrame.minX, y: topHeight - s.visibleFrame.maxY,
+                                                   width: s.visibleFrame.width, height: s.visibleFrame.height) } ?? .zero
+            return Display(id: p.id, name: screen?.localizedName ?? "Display \(i + 1)", isMain: i == 0,
+                           frame: frame, visible: visible, layout: layout)
+        }
+    }
+
+    /// Desktops on the main display.
+    static func layout() -> Layout { displays().first?.layout ?? Layout(desktops: [], currentSpaceID: 0) }
+
+    /// The one desktop a window is on, or nil (minimized, on all desktops…).
+    static func spaceID(of window: CGWindowID) -> Int? {
+        let s = CGSCopySpacesForWindows(conn, 0x7, [window] as CFArray).takeRetainedValue() as? [Int] ?? []
+        return s.count == 1 ? s[0] : nil
     }
 
     /// Desktop number a window is on, or nil (other display, minimized, on all desktops…).
     static func number(of window: CGWindowID, in layout: Layout) -> Int? {
-        let s = CGSCopySpacesForWindows(conn, 0x7, [window] as CFArray).takeRetainedValue() as? [Int] ?? []
-        guard s.count == 1 else { return nil }
-        return layout.number(ofSpace: s[0])
+        spaceID(of: window).flatMap(layout.number(ofSpace:))
+    }
+
+    /// The display and desktop a window is on.
+    static func place(ofWindow w: CGWindowID, in displays: [Display]) -> (Display, Place)? {
+        spaceID(of: w).flatMap { place(ofSpace: $0, in: displays) }
+    }
+
+    /// The display and desktop of a Space ID.
+    static func place(ofSpace id: Int, in displays: [Display]) -> (Display, Place)? {
+        for d in displays {
+            if let n = d.layout.number(ofSpace: id), let k = d.layout.key(of: n) {
+                return (d, Place(display: d.id, spaceID: id, number: n, key: k))
+            }
+        }
+        return nil
     }
 
     /// Windows on screen now, front to back.
@@ -80,6 +141,14 @@ final class Win {
         AXValueGetValue(p as! AXValue, .cgPoint, &pt)
         AXValueGetValue(s as! AXValue, .cgSize, &sz)
         return CGRect(origin: pt, size: sz)
+    }
+    func setFrame(_ r: CGRect) {
+        var pt = r.origin, sz = r.size
+        if let p = AXValueCreate(.cgPoint, &pt), let s = AXValueCreate(.cgSize, &sz) {
+            AXUIElementSetAttributeValue(ax, kAXPositionAttribute as CFString, p)   // first onto the display,
+            AXUIElementSetAttributeValue(ax, kAXSizeAttribute as CFString, s)       // then shrunk to fit,
+            AXUIElementSetAttributeValue(ax, kAXPositionAttribute as CFString, p)   // then exactly in place
+        }
     }
     var target: MoveTarget {
         MoveTarget(id: id, bundle: bundle, appName: appName, title: title, frame: { self.frame }, raise: {
@@ -196,7 +265,7 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let model = Model()
     var popover: NSPopover!
     var clickMonitor: Any?
-    var lastLayout: Layout?
+    var lastSummary = ""
 
     func applicationDidFinishLaunching(_ n: Notification) {
         load()
@@ -204,8 +273,8 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if mem.migrate(to: layout) { Log.write("migrated saved pins to desktop IDs") }
         _ = mem.remember(layout)
         save()
-        Log.write("started; desktops \(layout.summary)")
-        lastLayout = layout
+        lastSummary = Self.summary(Spaces.displays())
+        Log.write("started; desktops \(lastSummary)")
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = "◫"
@@ -269,11 +338,18 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// Re-read visible windows, keep window→pin bindings, and keep each pin's
     /// title in step with its window, so after a restart (when apps reopen with
     /// their last titles) the pin still recognizes it.
+    /// e.g. "1:main 2:93BB | other display 1:9F81 2:8D3D".
+    static func summary(_ displays: [Display]) -> String {
+        displays.map { ($0.isMain ? "" : "other display ") + $0.layout.summary }.joined(separator: " | ")
+    }
+
     func refresh() {
-        let layout = Spaces.layout()
-        if layout.desktops != lastLayout?.desktops {
-            Log.write("desktops changed: \(lastLayout?.summary ?? "?") → \(layout.summary)")
-            lastLayout = layout
+        let displays = Spaces.displays()
+        let layout = displays.first?.layout ?? Layout(desktops: [], currentSpaceID: 0)
+        let summary = Self.summary(displays)
+        if summary != lastSummary {
+            Log.write("desktops changed: \(lastSummary) → \(summary)")
+            lastSummary = summary
         }
         guard AXIsProcessTrusted() else { return }
         let live = readWindows()
@@ -329,15 +405,57 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return ok
     }
 
+    /// Switch the main display to desktop `target`.
     func go(to target: Int) async {
-        let layout = Spaces.layout()
-        guard var at = layout.currentNumber, layout.contains(target) else { return }
-        while at != target {
-            Input.ctrlArrow(right: target > at)
-            at += target > at ? 1 : -1
-            await sleep(0.45)
+        let main = Spaces.displays().first
+        guard let main, let id = main.layout.spaceID(of: target) else { return }
+        _ = await show(Place(display: main.id, spaceID: id, number: target, key: main.layout.key(of: target) ?? ""))
+    }
+
+    /// Switch a display to one of its desktops. ⌃← / ⌃→ act on the display
+    /// under the pointer, so the pointer is put on that display first.
+    @discardableResult
+    func show(_ p: Place) async -> Bool {
+        func now() -> Display? { Spaces.displays().first { $0.id == p.display } }
+        guard let d = now(), let to = d.layout.number(ofSpace: p.spaceID) else { return false }
+        if d.layout.currentSpaceID == p.spaceID { return true }
+        let pointer = CGEvent(source: nil)?.location ?? .zero
+        if !d.frame.isEmpty && !d.frame.contains(pointer) {
+            Input.mouse(.mouseMoved, CGPoint(x: d.frame.midX, y: d.frame.midY))
+            await sleep(0.15)
         }
+        // Switching several desktops takes a while to show up, so wait for it;
+        // if it ends up on the wrong one (a press was missed), press again from there.
+        for _ in 0..<2 {
+            guard var at = now()?.layout.currentNumber else { break }
+            while at != to {
+                Input.ctrlArrow(right: to > at)
+                at += to > at ? 1 : -1
+                await sleep(0.45)
+            }
+            for _ in 0..<20 {
+                await sleep(0.1)
+                if now()?.layout.currentSpaceID == p.spaceID { await sleep(0.2); return true }
+            }
+        }
+        Log.write("could not switch \(d.isMain ? "the main display" : d.name) to desktop \(to)"
+                  + " (it shows desktop \(now()?.layout.currentNumber.map(String.init) ?? "?"))")
+        return false
+    }
+
+    /// Put a window (on a desktop showing on `from`) onto the desktop showing on `to`.
+    func moveAcross(_ w: Win, from: Display, to: Display, place p: Place, reason: String) async -> Bool {
+        let fromNumber = Spaces.number(of: w.id, in: from.layout) ?? 0
+        func done(_ result: String) {
+            Log.write(LogLine.move(reason: reason, app: w.appName, title: w.title, from: fromNumber, to: p.number, result: result)
+                      + " (\(from.isMain ? "main display" : from.name) → \(to.isMain ? "main display" : to.name))")
+        }
+        guard let f = w.frame else { done("skipped, no window frame"); return false }
+        w.setFrame(Placement.frame(f, from: from.visible, to: to.visible))
         await sleep(0.3)
+        let ok = Spaces.spaceID(of: w.id) == p.spaceID
+        done(ok ? "ok" : "FAILED")
+        return ok
     }
 
     // MARK: restore
@@ -422,7 +540,7 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         statusItem.button?.title = "◫ " + (mem.name(of: n, in: layout) ?? "\(n)")
     }
 
-    /// Rebuild what the panel shows: every desktop with its windows.
+    /// Rebuild what the panel shows: every desktop on every display with its windows.
     func reloadModel() {
         model.trusted = AXIsProcessTrusted()
         model.enforce = mem.store.enforce
@@ -430,127 +548,232 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         updateTitle()
         guard model.trusted else { model.sections = []; return }
         refresh()
-        let layout = Spaces.layout()
+        let displays = Spaces.displays()
+        guard let main = displays.first?.layout else { model.sections = []; return }
+        let multi = displays.count > 1
+
+        // Name of each desktop, by Space ID; on other displays it says which display.
+        var title: [Int: String] = [:]
+        for d in displays {
+            for (i, desk) in d.layout.desktops.enumerated() {
+                let t = mem.store.desktopNames[desk.key] ?? "Desktop \(i + 1)"
+                title[desk.spaceID] = multi && !d.isMain ? "\(t) (\(d.name))" : t
+            }
+        }
+
         // The window server lists every window on every desktop (without titles); titles come from `seen`.
         let all = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         var bySpace: [Int: [Win]] = [:]
         var unread: [Int: Set<String>] = [:]
         for info in all where (info[kCGWindowLayer as String] as? Int) == 0 {
             guard let n = info[kCGWindowNumber as String] as? Int,
-                  let d = Spaces.number(of: CGWindowID(n), in: layout) else { continue }
-            if let w = seen[CGWindowID(n)] { bySpace[d, default: []].append(w) }
+                  let sid = Spaces.spaceID(of: CGWindowID(n)), title[sid] != nil else { continue }
+            if let w = seen[CGWindowID(n)] { bySpace[sid, default: []].append(w) }
             else if let b = info[kCGWindowBounds as String] as? [String: Double], (b["Height"] ?? 0) > 150,
                     let owner = info[kCGWindowOwnerName as String] as? String,
                     let pid = info[kCGWindowOwnerPID as String] as? pid_t,
                     pid != getpid(),
                     NSRunningApplication(processIdentifier: pid)?.activationPolicy == .regular {
-                unread[d, default: []].insert(owner)
+                unread[sid, default: []].insert(owner)
             }
         }
 
+        // The desktop (Space ID) each pin belongs on, on whichever display it is.
         let rules = mem.store.rules
-        let ruleDesktop = rules.map { mem.number(for: $0, in: layout) }
+        let ruleSpace: [Int?] = rules.map { r in
+            for d in displays {
+                if let k = r.desktop, let n = d.layout.number(ofKey: k) { return d.layout.spaceID(of: n) }
+            }
+            return mem.number(for: r, in: main).flatMap(main.spaceID(of:))
+        }
         var sections: [DesktopSection] = []
-        for d in 1...max(layout.count, 1) {
-            var rows: [WinRow] = []
-            var shown = Set<Int>()
-            for (i, r) in rules.enumerated() where ruleDesktop[i] == d && r.isAppWide {
-                rows.append(WinRow(id: "app-\(i)", windowID: nil, ruleIndex: i, bundle: r.app, appName: r.appName,
-                                   title: "All \(r.appName) windows", pinned: true, note: nil, kind: .appRule))
-            }
-            for w in (bySpace[d] ?? []).sorted(by: { ($0.appName, $0.title) < ($1.appName, $1.title) }) {
-                let i = mem.bound[w.id]
-                if let i { shown.insert(i) }
-                var note: String?
-                if let i, let rd = ruleDesktop[i], rd != d { note = "→ \(desktopName(rd))" }
-                else if i == nil, let a = rules.indices.first(where: { rules[$0].app == w.bundle && rules[$0].isAppWide }),
-                        let ad = ruleDesktop[a], ad != d {
-                    note = "→ \(desktopName(ad))"
+        for d in displays {
+            for (index, desk) in d.layout.desktops.enumerated() {
+                let sid = desk.spaceID
+                var rows: [WinRow] = []
+                var shown = Set<Int>()
+                for (i, r) in rules.enumerated() where ruleSpace[i] == sid && r.isAppWide {
+                    rows.append(WinRow(id: "app-\(i)", windowID: nil, ruleIndex: i, bundle: r.app, appName: r.appName,
+                                       title: "All \(r.appName) windows", pinned: true, note: nil, kind: .appRule))
                 }
-                rows.append(WinRow(id: "w-\(w.id)", windowID: w.id, ruleIndex: i, bundle: w.bundle, appName: w.appName,
-                                   title: w.title, pinned: i != nil, note: note, kind: .window))
+                for w in (bySpace[sid] ?? []).sorted(by: { ($0.appName, $0.title) < ($1.appName, $1.title) }) {
+                    let i = mem.bound[w.id]
+                    if let i { shown.insert(i) }
+                    var note: String?
+                    if let i, let rs = ruleSpace[i], rs != sid { note = "→ \(title[rs] ?? "?")" }
+                    else if i == nil, let a = rules.indices.first(where: { rules[$0].app == w.bundle && rules[$0].isAppWide }),
+                            let rs = ruleSpace[a], rs != sid {
+                        note = "→ \(title[rs] ?? "?")"
+                    }
+                    rows.append(WinRow(id: "w-\(w.id)", windowID: w.id, ruleIndex: i, bundle: w.bundle, appName: w.appName,
+                                       title: w.title, pinned: i != nil, note: note, kind: .window))
+                }
+                for (i, r) in rules.enumerated()
+                where ruleSpace[i] == sid && !r.isAppWide && !shown.contains(i) && mem.boundIDs(rule: i).isEmpty {
+                    rows.append(WinRow(id: "r-\(i)", windowID: nil, ruleIndex: i, bundle: r.app, appName: r.appName,
+                                       title: r.title, pinned: true, note: "not open", kind: .missing))
+                }
+                let place = Place(display: d.id, spaceID: sid, number: index + 1, key: desk.key)
+                sections.append(DesktopSection(
+                    id: "\(sid)", place: place, isMain: d.isMain, name: mem.store.desktopNames[desk.key],
+                    title: title[sid] ?? "Desktop \(index + 1)",
+                    displayHeader: multi && index == 0 ? d.name + (d.isMain ? " (main display)" : "") : nil,
+                    isCurrent: d.layout.currentSpaceID == sid,
+                    rows: rows, unreadApps: (unread[sid] ?? []).sorted()))
             }
-            for (i, r) in rules.enumerated()
-            where ruleDesktop[i] == d && !r.isAppWide && !shown.contains(i) && mem.boundIDs(rule: i).isEmpty {
-                rows.append(WinRow(id: "r-\(i)", windowID: nil, ruleIndex: i, bundle: r.app, appName: r.appName,
-                                   title: r.title, pinned: true, note: "not open", kind: .missing))
-            }
-            sections.append(DesktopSection(id: d, name: mem.name(of: d, in: layout),
-                                           isCurrent: layout.currentNumber == d,
-                                           rows: rows, unreadApps: (unread[d] ?? []).sorted()))
         }
         // Pins whose desktop was removed: listed so they can be forgotten or moved.
-        let orphans = rules.indices.filter { ruleDesktop[$0] == nil }.map { i in
+        let orphans = rules.indices.filter { ruleSpace[$0] == nil }.map { i in
             WinRow(id: "o-\(i)", windowID: nil, ruleIndex: i, bundle: rules[i].app, appName: rules[i].appName,
                    title: rules[i].isAppWide ? "All \(rules[i].appName) windows" : rules[i].title,
                    pinned: true, note: "desktop removed", kind: .missing)
         }
         if !orphans.isEmpty {
-            sections.append(DesktopSection(id: 0, name: "Desktop no longer exists", isCurrent: false,
-                                           rows: orphans, unreadApps: []))
+            sections.append(DesktopSection(id: "gone", place: nil, isMain: false, name: nil,
+                                           title: "Desktop no longer exists", displayHeader: multi ? "" : nil,
+                                           isCurrent: false, rows: orphans, unreadApps: []))
         }
         model.sections = sections
     }
 
+    /// Windows can be carried between desktops of the main display (⌃← / ⌃→),
+    /// and from any display to any other one; not between two desktops of a
+    /// display that isn't the main one.
+    func canMove(from: Place?, to: Place?) -> Bool {
+        guard let from, let to, from != to else { return false }
+        return from.display != to.display || Spaces.displays().first?.id == from.display
+    }
+
     // MARK: actions (called from the panel)
 
-    func togglePin(_ row: WinRow, desktop d: Int, wholeApp: Bool) {
-        let layout = Spaces.layout()
-        if wholeApp {
-            mem.toggleApp(row.bundle, appName: row.appName, on: d, in: layout)
-        } else if let i = row.ruleIndex {
+    func layout(of p: Place) -> Layout? { Spaces.displays().first { $0.id == p.display }?.layout }
+
+    func togglePin(_ row: WinRow, place: Place?, wholeApp: Bool) {
+        if let i = row.ruleIndex, !wholeApp || place == nil {
             mem.remove(at: i)
-        } else if let id = row.windowID {
-            mem.pin(WinKey(id: id, bundle: row.bundle, title: row.title), appName: row.appName, to: d, in: layout)
+        } else if let place, let layout = layout(of: place) {
+            if wholeApp {
+                mem.toggleApp(row.bundle, appName: row.appName, on: place.number, in: layout)
+            } else if let id = row.windowID {
+                mem.pin(WinKey(id: id, bundle: row.bundle, title: row.title), appName: row.appName, to: place.number, in: layout)
+            }
         }
         save(); reloadModel()
     }
 
-    func rename(_ d: Int, _ name: String) {
-        mem.rename(d, to: name, in: Spaces.layout())
+    func rename(_ p: Place, _ name: String) {
+        if let layout = layout(of: p) { mem.rename(p.number, to: name, in: layout) }
         save(); reloadModel()
     }
 
     /// Dragged (or "Move to") a window onto another desktop: remember it there and carry it over.
-    func move(_ id: CGWindowID, to target: Int) {
+    func move(_ id: CGWindowID, to dst: Place) {
         guard !busy, let w = seen[id] else { return }
-        let layout = Spaces.layout()
-        mem.pin(w.key, appName: w.appName, to: target, in: layout)
+        let displays = Spaces.displays()
+        guard let (_, src) = Spaces.place(ofWindow: id, in: displays), canMove(from: src, to: dst),
+              let dstLayout = displays.first(where: { $0.id == dst.display })?.layout else { return }
+        mem.pin(w.key, appName: w.appName, to: dst.number, in: dstLayout)
         save()
         popover.performClose(nil)
         busy = true
         Task { @MainActor in
-            let start = layout.currentNumber ?? 1
-            var ok = true
-            if let from = Spaces.number(of: id, in: layout), from != target {
-                await go(to: from)
-                ok = await carry(w.target, to: target, reason: "dragged in panel")
-                await go(to: start)
-            }
+            let ok = await carryAll({ $0.id == id }, from: src, to: dst, reason: "dragged in panel").failed == 0
             busy = false
             refresh(); updateTitle()
-            if !ok { notify("Couldn't move \(w.appName) to \(desktopName(target)). It is still pinned there; Restore will try again. Details are in the log.") }
+            if !ok { notify("Couldn't move \(w.appName) to that desktop. It is still pinned there; Restore will try again. Details are in the log.") }
         }
+    }
+
+    /// Move every window on desktop `src` (and its pins) to desktop `dst`.
+    func moveAll(from src: Place, to dst: Place) {
+        guard !busy, canMove(from: src, to: dst) else { return }
+        popover.performClose(nil)
+        busy = true
+        Log.write("move all windows from \(src.key.prefix(4)) to \(dst.key.prefix(4))")
+        Task { @MainActor in
+            let (moved, failed) = await carryAll({ _ in true }, from: src, to: dst, reason: "move all")
+            let pins = mem.movePins(from: src.key, to: dst.key, number: dst.number)
+            save()
+            busy = false
+            refresh(); updateTitle()
+            if failed > 0 || moved + pins == 0 {
+                notify(moved + failed == 0 ? "There were no windows to move."
+                       : "Moved \(moved) window(s); \(failed) could not be moved (see the log).")
+            }
+        }
+    }
+
+    /// Move every window of an app on desktop `src` (and their pins there) to desktop `dst`.
+    func moveApp(_ bundle: String, appName: String, from src: Place, to dst: Place) {
+        guard !busy, canMove(from: src, to: dst) else { return }
+        popover.performClose(nil)
+        busy = true
+        Log.write("move all \(appName) windows from \(src.key.prefix(4)) to \(dst.key.prefix(4))")
+        Task { @MainActor in
+            let (moved, failed) = await carryAll({ $0.bundle == bundle }, from: src, to: dst, reason: "move app")
+            mem.movePins(from: src.key, to: dst.key, number: dst.number, app: bundle)
+            save()
+            busy = false
+            refresh(); updateTitle()
+            if failed > 0 { notify("Moved \(moved) \(appName) window(s); \(failed) could not be moved (see the log).") }
+        }
+    }
+
+    /// Carry the windows on desktop `src` that pass `which` to desktop `dst`. You end up on `dst`.
+    func carryAll(_ which: @escaping (Win) -> Bool, from src: Place, to dst: Place, reason: String) async -> (moved: Int, failed: Int) {
+        var moved = 0, failed = 0
+        func windowsOnSource() -> [Win] {
+            readWindows().values
+                .filter { Spaces.spaceID(of: $0.id) == src.spaceID && which($0) }
+                .sorted { $0.id < $1.id }
+        }
+        let displays = Spaces.displays()
+        if src.display == dst.display {
+            // On the main display: hold each window's title bar while switching desktops.
+            var tried = Set<CGWindowID>()
+            while true {
+                await show(src)
+                guard let w = windowsOnSource().first(where: { !tried.contains($0.id) }) else { break }
+                tried.insert(w.id)
+                if await carry(w.target, to: dst.number, reason: reason) { moved += 1 } else { failed += 1 }
+            }
+            await show(dst)
+        } else if let from = displays.first(where: { $0.id == src.display }),
+                  let to = displays.first(where: { $0.id == dst.display }) {
+            // To another display: show both desktops, then put each window onto the other display.
+            let pointer = CGEvent(source: nil)?.location
+            let shown = await show(dst)
+            let shownSrc = await show(src)
+            if shown && shownSrc {
+                for w in windowsOnSource() {
+                    if await moveAcross(w, from: from, to: to, place: dst, reason: reason) { moved += 1 } else { failed += 1 }
+                }
+            } else {
+                failed = max(windowsOnSource().count, 1)
+            }
+            if let pointer { Input.mouse(.mouseMoved, pointer) }
+        }
+        return (moved, failed)
     }
 
     func pinAll() {
         refresh()
-        let layout = Spaces.layout()
+        let displays = Spaces.displays()
         for (id, w) in seen {
-            guard let d = Spaces.number(of: id, in: layout) else { continue }
-            mem.pin(w.key, appName: w.appName, to: d, in: layout)
+            guard let (d, p) = Spaces.place(ofWindow: id, in: displays) else { continue }
+            mem.pin(w.key, appName: w.appName, to: p.number, in: d.layout)
         }
         save(); reloadModel()
     }
 
-    /// Switch to desktop `d` (from clicking its name in the panel).
-    func goTo(_ d: Int) {
+    /// Switch to a desktop (from clicking its name in the panel).
+    func goTo(_ p: Place) {
         popover.performClose(nil)
         guard !busy else { return }
         busy = true
         Task { @MainActor in
             await sleep(0.15)   // let the panel close first
-            await go(to: d)
+            await show(p)
             busy = false
             updateTitle()
         }
@@ -705,11 +928,17 @@ struct WinRow: Identifiable {
 }
 
 struct DesktopSection: Identifiable {
-    let id: Int          // desktop number
+    let id: String
+    let place: Place?        // nil: pins whose desktop was removed
+    let isMain: Bool         // on the main display
     let name: String?
+    let title: String        // its name, or "Desktop 2"; says the display if it's another one
+    let displayHeader: String?   // shown above the first desktop of each display, when there are several
     let isCurrent: Bool
     let rows: [WinRow]
     let unreadApps: [String]
+    var number: Int { place?.number ?? 0 }
+    var hasWindows: Bool { rows.contains { $0.windowID != nil } || !unreadApps.isEmpty }
 }
 
 final class Model: ObservableObject {
@@ -731,10 +960,10 @@ func appIcon(_ bundle: String) -> NSImage {
 struct PanelView: View {
     @ObservedObject var model: Model
     let app: App
-    @State private var editing: Int?
+    @State private var editing: String?
     @State private var draft = ""
-    @State private var dropTarget: Int?
-    @State private var hovered: Int?
+    @State private var dropTarget: String?
+    @State private var hovered: String?
     @FocusState private var nameFocused: Bool
 
     var body: some View {
@@ -761,32 +990,60 @@ struct PanelView: View {
     }
 
     // One desktop: clickable name header, then its windows. The whole block is a drop target.
+    /// Desktops the windows of `s` can be moved to.
+    func targets(for s: DesktopSection) -> [DesktopSection] {
+        model.sections.filter { app.canMove(from: s.place, to: $0.place) }
+    }
+
     func section(_ s: DesktopSection) -> some View {
         VStack(alignment: .leading, spacing: 0) {
+            if let h = s.displayHeader {
+                Text(h).font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+                    .textCase(.uppercase)
+                    .padding(.horizontal, 8).padding(.top, s.id == model.sections.first?.id ? 2 : 8).padding(.bottom, 2)
+            }
             HStack(spacing: 6) {
-                Text(s.id == 0 ? "–" : "\(s.id)").font(.system(size: 11, weight: .semibold).monospacedDigit())
+                Text(s.place == nil ? "–" : "\(s.number)").font(.system(size: 11, weight: .semibold).monospacedDigit())
                     .foregroundStyle(.secondary).frame(width: 14)
-                if editing == s.id {
-                    TextField("Desktop \(s.id)", text: $draft)
+                if editing == s.id, let p = s.place {
+                    TextField("Desktop \(s.number)", text: $draft)
                         .textFieldStyle(.roundedBorder)
                         .focused($nameFocused)
-                        .onSubmit { app.rename(s.id, draft); editing = nil }
+                        .onSubmit { app.rename(p, draft); editing = nil }
                         .onExitCommand { editing = nil }
                     Spacer()
                 } else {
                     // Clicking the number/name (anywhere left of the pencil) switches to that desktop.
                     HStack(spacing: 6) {
-                        Text(s.name ?? "Desktop \(s.id)")
+                        Text(s.place == nil ? s.title : s.name ?? "Desktop \(s.number)")
                             .font(.system(size: 12, weight: .semibold))
                         Spacer()
-                        if s.isCurrent { Text("you are here").font(.system(size: 10)).foregroundStyle(.secondary) }
+                        if s.isCurrent {
+                            Text(s.isMain ? "you are here" : "showing").font(.system(size: 10)).foregroundStyle(.secondary)
+                        }
                     }
                     .contentShape(Rectangle())
-                    .onTapGesture { if s.id != 0 { app.goTo(s.id) } }
-                    .help(s.id == 0 ? "Pins for a desktop that was removed" : s.isCurrent ? "You are on this desktop" : "Go to this desktop")
+                    .onTapGesture { if let p = s.place { app.goTo(p) } }
+                    .help(s.place == nil ? "Pins for a desktop that was removed"
+                          : s.isCurrent ? "This desktop is showing" : "Go to this desktop")
+                }
+                if s.hasWindows && !targets(for: s).isEmpty, let p = s.place {
+                    Menu {
+                        Section("Move all windows to") {
+                            ForEach(targets(for: s)) { t in
+                                Button(t.title) { if let tp = t.place { app.moveAll(from: p, to: tp) } }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "rectangle.portrait.and.arrow.right").foregroundStyle(.secondary)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("Move all windows on this desktop to another desktop")
                 }
                 Button {
-                    if editing == s.id { app.rename(s.id, draft); editing = nil }
+                    if editing == s.id, let p = s.place { app.rename(p, draft); editing = nil }
                     else { draft = s.name ?? ""; editing = s.id; nameFocused = true }
                 } label: {
                     Image(systemName: editing == s.id ? "checkmark" : "pencil")
@@ -794,8 +1051,8 @@ struct PanelView: View {
                 }
                 .buttonStyle(.plain)
                 .help(editing == s.id ? "Save name" : "Rename this desktop")
-                .opacity(s.id == 0 ? 0 : 1)
-                .disabled(s.id == 0)
+                .opacity(s.place == nil ? 0 : 1)
+                .disabled(s.place == nil)
             }
             .background(RoundedRectangle(cornerRadius: 4)
                 .fill(hovered == s.id && editing != s.id ? Color.primary.opacity(0.07) : Color.clear))
@@ -816,11 +1073,11 @@ struct PanelView: View {
         .background(RoundedRectangle(cornerRadius: 6)
             .fill(dropTarget == s.id ? Color.accentColor.opacity(0.18) : Color.clear))
         .dropDestination(for: String.self) { items, _ in
-            guard s.id != 0, let first = items.first, let id = UInt32(first) else { return false }
-            app.move(CGWindowID(id), to: s.id)
+            guard let p = s.place, let first = items.first, let id = UInt32(first) else { return false }
+            app.move(CGWindowID(id), to: p)
             return true
         } isTargeted: { on in
-            if on && s.id != 0 { dropTarget = s.id } else if dropTarget == s.id { dropTarget = nil }
+            if on && s.place != nil { dropTarget = s.id } else if dropTarget == s.id { dropTarget = nil }
         }
     }
 
@@ -828,14 +1085,14 @@ struct PanelView: View {
     func row(_ r: WinRow, in s: DesktopSection) -> some View {
         let line = HStack(spacing: 6) {
             Button {
-                app.togglePin(r, desktop: s.id, wholeApp: NSEvent.modifierFlags.contains(.option))
+                app.togglePin(r, place: s.place, wholeApp: NSEvent.modifierFlags.contains(.option))
             } label: {
                 Image(systemName: r.pinned ? "checkmark.circle.fill" : "circle")
                     .foregroundStyle(r.pinned ? Color.accentColor : Color.secondary)
             }
             .buttonStyle(.plain)
             .help(r.kind == .window
-                  ? "Keep this window on \(app.desktopName(s.id)). ⌥-click: keep every \(r.appName) window here."
+                  ? "Keep this window on \(s.title). ⌥-click: keep every \(r.appName) window here."
                   : "Click to forget")
             Image(nsImage: appIcon(r.bundle)).resizable().frame(width: 15, height: 15)
             Text(r.title).lineLimit(1).truncationMode(.middle)
@@ -852,15 +1109,22 @@ struct PanelView: View {
         .contentShape(Rectangle())
         .contextMenu {
             if let id = r.windowID {
-                ForEach(model.sections.filter { $0.id != s.id && $0.id != 0 }) { other in
-                    Button("Move to \(other.name ?? "Desktop \(other.id)")") { app.move(id, to: other.id) }
+                ForEach(targets(for: s)) { other in
+                    Button("Move to \(other.title)") { if let p = other.place { app.move(id, to: p) } }
+                }
+                if s.rows.filter({ $0.bundle == r.bundle && $0.windowID != nil }).count > 1, let p = s.place {
+                    Menu("Move all \(r.appName) windows here to") {
+                        ForEach(targets(for: s)) { other in
+                            Button(other.title) { if let tp = other.place { app.moveApp(r.bundle, appName: r.appName, from: p, to: tp) } }
+                        }
+                    }
                 }
                 Divider()
-                Button("Keep every \(r.appName) window on \(app.desktopName(s.id))") {
-                    app.togglePin(r, desktop: s.id, wholeApp: true)
+                Button("Keep every \(r.appName) window on \(s.title)") {
+                    app.togglePin(r, place: s.place, wholeApp: true)
                 }
             }
-            if r.pinned { Button("Forget") { app.togglePin(r, desktop: s.id, wholeApp: false) } }
+            if r.pinned { Button("Forget") { app.togglePin(r, place: nil, wholeApp: false) } }
         }
 
         if let id = r.windowID {
@@ -971,18 +1235,21 @@ func renderOverview(to path: String) {
     let code = "com.microsoft.VSCode", term = "com.apple.Terminal", preview = "com.apple.Preview"
     let edit = "com.apple.TextEdit", books = "com.apple.iBooksX"
     model.sections = [
-        DesktopSection(id: 1, name: "Focus", isCurrent: true, rows: [
+        DesktopSection(id: "1", place: Place(display: "Main", spaceID: 1, number: 1, key: "1"), isMain: true,
+                       name: "Focus", title: "Focus", displayHeader: nil, isCurrent: true, rows: [
             w(1, term, "Terminal", "All Terminal windows", kind: .appRule),
             w(2, code, "Code", "SpacesMemory.swift — spaces-memory"),
             w(3, code, "Code", "train.py — xray-models"),
             w(4, term, "Terminal", "spaces-memory — -zsh — 120×32"),
         ], unreadApps: []),
-        DesktopSection(id: 2, name: "Research", isCurrent: false, rows: [
+        DesktopSection(id: "2", place: Place(display: "Main", spaceID: 2, number: 2, key: "2"), isMain: true,
+                       name: "Research", title: "Research", displayHeader: nil, isCurrent: false, rows: [
             w(5, preview, "Preview", "survey-2026.pdf"),
             w(7, books, "Books", "Deep Learning"),
             w(8, code, "Code", "notes.md — paper-draft", pinned: true, note: "→ Writing"),
         ], unreadApps: []),
-        DesktopSection(id: 3, name: "Writing", isCurrent: false, rows: [
+        DesktopSection(id: "3", place: Place(display: "Main", spaceID: 3, number: 3, key: "3"), isMain: true,
+                       name: "Writing", title: "Writing", displayHeader: nil, isCurrent: false, rows: [
             w(9, edit, "TextEdit", "outline.txt", pinned: false),
             w(10, code, "Code", "main.tex — paper-draft", note: "not open", kind: .missing),
         ], unreadApps: ["Finder"]),

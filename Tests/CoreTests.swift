@@ -41,6 +41,52 @@ let code = "com.microsoft.VSCode", brave = "com.brave.Browser", term = "com.appl
 
 // MARK: - Tests: desktops
 
+/// Plugging in a monitor that becomes the main display: the laptop keeps
+/// desktops A and B. Their pins are not lost, not moved, and not replaced by
+/// whatever desktop now has their old number.
+func testDesktopsOnAnotherDisplayAreNotGone() {
+    var m = Memory()
+    m.pin(win(1, code, "pocus"), appName: "Code", to: 2, in: fiveDesktops())
+    m.toggleApp(term, appName: "Terminal", on: 3, in: fiveDesktops())
+    _ = m.remember(fiveDesktops())
+    var monitor = Layout.parse(spaces: [spaceEntry(1, ""), spaceEntry(40, N), spaceEntry(41, "MMMM")], current: 1)
+    monitor.elsewhere = [A, B]
+    equal(m.number(for: m.store.rules[0], in: monitor), nil, "pin to a laptop desktop has no number on the monitor;")
+    check(m.plan([(win(1, code, "pocus"), 2)], in: monitor).isEmpty, "a window is not pulled off another display")
+    check(m.plan([(win(5, term, "zsh"), 1)], in: monitor).isEmpty, "nor are windows of an app pinned there")
+
+    // Even if none of the main display's desktops were seen before.
+    var fresh = Memory()
+    fresh.pin(win(1, code, "pocus"), appName: "Code", to: 2, in: fiveDesktops())
+    equal(fresh.number(for: fresh.store.rules[0], in: monitor), nil, "no fallback to desktop numbers;")
+
+    // The laptop's own layout still finds them.
+    var laptop = Layout.parse(spaces: [spaceEntry(5, A), spaceEntry(6, B)], current: 5)
+    laptop.elsewhere = ["main", N, "MMMM"]
+    equal(m.number(for: m.store.rules[0], in: laptop), 1)
+}
+
+func testRememberIncludesOtherDisplays() {
+    var m = Memory()
+    var l = Layout.parse(spaces: [spaceEntry(1, ""), spaceEntry(5, A)], current: 1)
+    l.elsewhere = [C, B]
+    check(m.remember(l), "should report a change")
+    equal(m.store.knownDesktops, [A, B, C])
+}
+
+func testMovePinsToAnotherDesktop() {
+    var m = Memory()
+    m.pin(win(1, code, "a"), appName: "Code", to: 2, in: fiveDesktops())
+    m.pin(win(2, code, "b"), appName: "Code", to: 3, in: fiveDesktops())
+    m.toggleApp(term, appName: "Terminal", on: 2, in: fiveDesktops())
+    equal(m.movePins(from: A, to: N, number: 4), 2)
+    equal(m.store.rules.map(\.desktop), [N, B, N])
+    equal(m.store.rules.map(\.space), [4, 3, 4])
+
+    equal(m.movePins(from: N, to: C, number: 4, app: term), 1, "only that app's pins;")
+    equal(m.store.rules.map(\.desktop), [N, B, C])
+}
+
 func testParseLayout() {
     let l = Layout.parse(spaces: [spaceEntry(1, ""), spaceEntry(9, "X", type: 4), spaceEntry(5, A)], current: 5)
     equal(l.count, 2, "full-screen spaces are not desktops;")
@@ -338,6 +384,16 @@ func testOnlyGrabsWhenWindowIsOnTop() {
     equal(Grab.topWindow(at: CGPoint(x: 250, y: 10), in: [menuBar, cover, mine]), 2)
 }
 
+func testPlacementKeepsOffsetAndFits() {
+    let laptop = CGRect(x: 0, y: 1890, width: 1800, height: 1131)
+    let monitor = CGRect(x: 0, y: 31, width: 3360, height: 1859)
+    equal(Placement.frame(CGRect(x: 100, y: 1990, width: 800, height: 600), from: laptop, to: monitor),
+          CGRect(x: 100, y: 131, width: 800, height: 600), "same offset from the top-left;")
+    let big = Placement.frame(CGRect(x: 3000, y: 0, width: 4000, height: 900), from: monitor, to: laptop)
+    equal(big.width, 1800, "shrunk to fit;")
+    check(laptop.contains(big), "inside the target display: \(big)")
+}
+
 func testLogLine() {
     let s = LogLine.move(reason: "restore", app: "Code", title: String(repeating: "x", count: 200), from: 3, to: 5, result: "ok")
     check(s.hasPrefix("move [restore] Code \""), "log line format")
@@ -379,6 +435,10 @@ struct Runner {
             ("inserted desktop causes no moves", testInsertedDesktopCausesNoMoves),
             ("grab point inside title bar", testGrabPointIsInsideTitleBar),
             ("only grab when window is on top", testOnlyGrabsWhenWindowIsOnTop),
+            ("desktops on another display are not gone", testDesktopsOnAnotherDisplayAreNotGone),
+            ("remember includes other displays", testRememberIncludesOtherDisplays),
+            ("move pins to another desktop", testMovePinsToAnotherDesktop),
+            ("placement keeps offset and fits", testPlacementKeepsOffsetAndFits),
             ("log line", testLogLine),
         ]
         for (name, t) in tests {

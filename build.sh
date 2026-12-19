@@ -1,6 +1,15 @@
 #!/bin/sh
 # ./build.sh        run the tests, then build SpacesMemory.app into ./build and copy it to ~/Applications
 # ./build.sh test   run the tests only
+# ./build.sh run    build, then quit the running copy and open the new one
+#
+# The app is signed with a local certificate, "SpacesMemory Local Signing",
+# made on the first build and kept in a keychain of its own,
+# ~/Library/Keychains/spaces-memory-signing.keychain-db (its password is just
+# "spaces-memory": it holds nothing else). Because the certificate stays the
+# same, macOS keeps the Accessibility permission across rebuilds. (Signed
+# without it, every build counts as a new app.)
+# To remove it: security delete-keychain ~/Library/Keychains/spaces-memory-signing.keychain-db
 set -e
 cd "$(dirname "$0")"
 mkdir -p build
@@ -27,8 +36,43 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSUIElement</key><true/>
 </dict></plist>
 PLIST
-codesign --force --sign - "$APP"
+
+IDENTITY="SpacesMemory Local Signing"
+KEYCHAIN="$HOME/Library/Keychains/spaces-memory-signing.keychain-db"
+KCPASS=spaces-memory
+if [ ! -f "$KEYCHAIN" ]; then
+  echo "Making the local signing certificate \"$IDENTITY\" (once)…"
+  T=$(mktemp -d)
+  cat > "$T/cert.cfg" <<CFG
+[req]
+distinguished_name = dn
+x509_extensions = ext
+prompt = no
+[dn]
+CN = $IDENTITY
+[ext]
+basicConstraints = critical, CA:false
+keyUsage = critical, digitalSignature
+extendedKeyUsage = critical, codeSigning
+CFG
+  /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -config "$T/cert.cfg" \
+    -keyout "$T/key.pem" -out "$T/cert.pem" 2>/dev/null
+  /usr/bin/openssl pkcs12 -export -inkey "$T/key.pem" -in "$T/cert.pem" -out "$T/id.p12" -passout pass:local
+  security create-keychain -p "$KCPASS" "$KEYCHAIN"
+  security set-keychain-settings "$KEYCHAIN"   # don't lock itself
+  security import "$T/id.p12" -k "$KEYCHAIN" -P local -T /usr/bin/codesign >/dev/null
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPASS" "$KEYCHAIN" >/dev/null
+  rm -rf "$T"
+fi
+security unlock-keychain -p "$KCPASS" "$KEYCHAIN"
+codesign --force --keychain "$KEYCHAIN" --sign "$IDENTITY" "$APP"
 mkdir -p "$HOME/Applications"
 rm -rf "$HOME/Applications/SpacesMemory.app"
 cp -R "$APP" "$HOME/Applications/"
 echo "Built $HOME/Applications/SpacesMemory.app"
+
+if [ "$1" = "run" ]; then
+  pkill -x SpacesMemory && sleep 1 || true
+  open "$HOME/Applications/SpacesMemory.app"
+  echo "Opened it; log: ~/Library/Logs/SpacesMemory.log"
+fi

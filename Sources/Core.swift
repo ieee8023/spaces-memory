@@ -15,10 +15,13 @@ struct Desktop: Equatable {
     let key: String
 }
 
-/// The desktops on the main display, in Mission Control order.
+/// The desktops on one display (the main one, unless said otherwise), in
+/// Mission Control order. `elsewhere` holds the keys of desktops on the other
+/// displays: they exist, so pins to them are neither lost nor moved here.
 struct Layout: Equatable {
     var desktops: [Desktop]
     var currentSpaceID: Int
+    var elsewhere: Set<String> = []
 
     /// Builds a layout from one display's entry of CGSCopyManagedDisplaySpaces.
     /// Only ordinary desktops (type 0) count; full-screen apps are skipped.
@@ -39,6 +42,7 @@ struct Layout: Equatable {
     /// 1-based desktop number of a Space ID.
     func number(ofSpace id: Int) -> Int? { desktops.firstIndex { $0.spaceID == id }.map { $0 + 1 } }
     func number(ofKey key: String) -> Int? { desktops.firstIndex { $0.key == key }.map { $0 + 1 } }
+    func spaceID(of number: Int) -> Int? { desktops.indices.contains(number - 1) ? desktops[number - 1].spaceID : nil }
     func key(of number: Int) -> String? { desktops.indices.contains(number - 1) ? desktops[number - 1].key : nil }
     var currentNumber: Int? { number(ofSpace: currentSpaceID) }
     func contains(_ number: Int) -> Bool { number >= 1 && number <= desktops.count }
@@ -153,14 +157,15 @@ struct Memory {
         keys.formUnion(store.rules.compactMap(\.desktop))
         keys.formUnion(store.desktopNames.keys)
         keys.remove("main")
-        return keys.contains { layout.number(ofKey: $0) != nil }
+        return keys.contains { layout.number(ofKey: $0) != nil || layout.elsewhere.contains($0) }
     }
 
-    /// Desktop number a pin points to now, or nil if its desktop no longer exists.
+    /// Desktop number a pin points to now, or nil if its desktop no longer
+    /// exists or is on another display.
     func number(for rule: Rule, in layout: Layout) -> Int? {
         if let k = rule.desktop {
             if let n = layout.number(ofKey: k) { return n }
-            if recognizes(layout) { return nil }
+            if layout.elsewhere.contains(k) || recognizes(layout) { return nil }
         }
         return layout.contains(rule.space) ? rule.space : nil
     }
@@ -169,8 +174,9 @@ struct Memory {
     /// current. Returns true if anything changed.
     mutating func remember(_ layout: Layout) -> Bool {
         var changed = false
-        for d in layout.desktops where d.key != "main" && !store.knownDesktops.contains(d.key) {
-            store.knownDesktops.append(d.key); changed = true
+        for k in layout.desktops.map(\.key) + layout.elsewhere.sorted()
+        where k != "main" && !store.knownDesktops.contains(k) {
+            store.knownDesktops.append(k); changed = true
         }
         for i in store.rules.indices {
             if let k = store.rules[i].desktop, let n = layout.number(ofKey: k), store.rules[i].space != n {
@@ -254,6 +260,18 @@ struct Memory {
         }
     }
 
+    /// Point every pin on desktop `from` (only an app's, if `app` is given) at
+    /// desktop `to` (number `n` on its display), e.g. after moving all of a
+    /// desktop's windows. Returns how many moved.
+    @discardableResult
+    mutating func movePins(from: String, to: String, number n: Int, app: String? = nil) -> Int {
+        var moved = 0
+        for i in store.rules.indices where store.rules[i].desktop == from && (app == nil || store.rules[i].app == app) {
+            store.rules[i].desktop = to; store.rules[i].space = n; moved += 1
+        }
+        return moved
+    }
+
     mutating func remove(at i: Int) {
         guard store.rules.indices.contains(i) else { return }
         store.rules.remove(at: i)
@@ -310,6 +328,19 @@ enum Grab {
     /// never pick up a different window that is covering it.
     static func isSafe(_ id: UInt32, at p: CGPoint, in windows: [OnScreen]) -> Bool {
         topWindow(at: p, in: windows) == id
+    }
+}
+
+// MARK: - Moving a window to another display
+
+enum Placement {
+    /// Where a window from display area `from` goes in display area `to`: the
+    /// same offset from the top-left corner, shrunk and shifted to fit inside.
+    static func frame(_ f: CGRect, from: CGRect, to: CGRect) -> CGRect {
+        let w = min(f.width, to.width), h = min(f.height, to.height)
+        let x = min(max(to.minX + f.minX - from.minX, to.minX), to.maxX - w)
+        let y = min(max(to.minY + f.minY - from.minY, to.minY), to.maxY - h)
+        return CGRect(x: x, y: y, width: w, height: h)
     }
 }
 
