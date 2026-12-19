@@ -133,6 +133,10 @@ final class Win {
         self.id = id; self.ax = ax; self.pid = pid; self.bundle = bundle; self.appName = appName; self.title = title
     }
     var key: WinKey { WinKey(id: id, bundle: bundle, title: title) }
+    var isMinimized: Bool {
+        var v: CFTypeRef?
+        return AXUIElementCopyAttributeValue(ax, kAXMinimizedAttribute as CFString, &v) == .success && (v as? Bool) == true
+    }
     var frame: CGRect? {
         var p: CFTypeRef?, s: CFTypeRef?
         guard AXUIElementCopyAttributeValue(ax, kAXPositionAttribute as CFString, &p) == .success,
@@ -779,6 +783,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             let rs = ruleSpace[a], rs != sid {
                         note = "→ \(title[rs] ?? "?")"
                     }
+                    if w.isMinimized { note = note.map { "minimized " + $0 } ?? "minimized" }
                     rows.append(WinRow(id: "w-\(w.id)", windowID: w.id, ruleIndex: i, bundle: w.bundle, appName: w.appName,
                                        title: w.title, pinned: i != nil, note: note, kind: .window))
                 }
@@ -1094,6 +1099,25 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let pointer { Input.mouse(.mouseMoved, pointer) }
         }
         return (moved, failed)
+    }
+
+    /// Clicked a window in the panel: go to its desktop and bring it to the front.
+    func reveal(_ id: CGWindowID) {
+        guard !busy, let w = seen[id] ?? readWindows()[id] else { return }
+        hidePanel()
+        busy = true
+        Task { @MainActor in
+            await sleep(0.15)
+            if let (_, p) = Spaces.place(ofWindow: id, in: Spaces.displays()) {
+                let pointer = CGEvent(source: nil)?.location
+                await show(p)
+                if let pointer { Input.mouse(.mouseMoved, pointer) }
+            }
+            if w.isMinimized { AXUIElementSetAttributeValue(w.ax, kAXMinimizedAttribute as CFString, kCFBooleanFalse) }
+            w.target.raise()
+            busy = false
+            updateTitle()
+        }
     }
 
     func pinAll() {
@@ -1573,6 +1597,8 @@ struct PanelView: View {
         .padding(.leading, 8).padding(.trailing, 6).padding(.vertical, 1.5)
         .opacity(r.kind == .missing ? 0.55 : 1)
         .contentShape(Rectangle())
+        .onTapGesture { if let id = r.windowID { app.reveal(id) } }
+        .help(r.windowID == nil ? "" : "Click to show this window")
         .contextMenu {
             if let id = r.windowID {
                 ForEach(targets(for: s)) { other in
