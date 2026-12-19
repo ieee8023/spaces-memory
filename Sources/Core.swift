@@ -334,6 +334,16 @@ enum Grab {
 // MARK: - Moving a window to another display
 
 enum Placement {
+    /// True if two rectangles cover mostly the same area. Used to match a
+    /// display to its part of Mission Control. Displays that only touch (one
+    /// above the other) share an edge but no area, so they never match.
+    static func sameArea(_ a: CGRect, _ b: CGRect) -> Bool {
+        let i = a.intersection(b)
+        guard !i.isNull, a.width > 0, a.height > 0, b.width > 0, b.height > 0 else { return false }
+        let area = i.width * i.height
+        return area > a.width * a.height * 0.8 && area > b.width * b.height * 0.8
+    }
+
     /// Where a window from display area `from` goes in display area `to`: the
     /// same offset from the top-left corner, shrunk and shifted to fit inside.
     static func frame(_ f: CGRect, from: CGRect, to: CGRect) -> CGRect {

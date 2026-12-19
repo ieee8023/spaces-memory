@@ -154,7 +154,7 @@ final class Win {
         MoveTarget(id: id, bundle: bundle, appName: appName, title: title, frame: { self.frame }, raise: {
             NSRunningApplication(processIdentifier: self.pid)?.activate()
             AXUIElementPerformAction(self.ax, kAXRaiseAction as CFString)
-        })
+        }, setFrame: { self.setFrame($0) })
     }
 }
 
@@ -166,6 +166,8 @@ struct MoveTarget {
     let title: String
     let frame: () -> CGRect?
     let raise: () -> Void
+    /// Sets the window's frame directly (app windows, through Accessibility).
+    var setFrame: ((CGRect) -> Void)? = nil
 }
 
 private func axString(_ e: AXUIElement, _ attr: String) -> String? {
@@ -195,6 +197,136 @@ func readWindows() -> [CGWindowID: Win] {
         }
     }
     return out
+}
+
+// MARK: - Mission Control (adding a desktop)
+
+/// macOS has no call for adding a desktop, so this does it like a person would:
+/// open Mission Control and press "Add Desktop" (the + at the end of a
+/// display's row of desktops). Since macOS 27 Mission Control belongs to
+/// WindowManager; before that, to the Dock. Its parts have the same identifiers.
+enum MissionControl {
+    static var owners: [AXUIElement] {
+        ["com.apple.WindowManager", "com.apple.dock"].compactMap {
+            NSRunningApplication.runningApplications(withBundleIdentifier: $0).first
+                .map { AXUIElementCreateApplication($0.processIdentifier) }
+        }
+    }
+
+    static func children(_ e: AXUIElement) -> [AXUIElement] {
+        var v: CFTypeRef?
+        AXUIElementCopyAttributeValue(e, kAXChildrenAttribute as CFString, &v)
+        return v as? [AXUIElement] ?? []
+    }
+
+    static func frame(_ e: AXUIElement) -> CGRect? {
+        var p: CFTypeRef?, s: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(e, kAXPositionAttribute as CFString, &p) == .success,
+              AXUIElementCopyAttributeValue(e, kAXSizeAttribute as CFString, &s) == .success else { return nil }
+        var pt = CGPoint.zero, sz = CGSize.zero
+        AXValueGetValue(p as! AXValue, .cgPoint, &pt); AXValueGetValue(s as! AXValue, .cgSize, &sz)
+        return CGRect(origin: pt, size: sz)
+    }
+
+    /// Elements with this identifier, searched breadth-first (window thumbnails are skipped).
+    static func find(_ id: String, in roots: [AXUIElement], depth: Int = 4) -> [AXUIElement] {
+        var found: [AXUIElement] = [], level = roots
+        for _ in 0..<depth where !level.isEmpty {
+            var next: [AXUIElement] = []
+            for e in level {
+                let eid = axString(e, kAXIdentifierAttribute)
+                if eid == id { found.append(e) }
+                if eid?.hasPrefix("mc") ?? true { next += children(e) }
+            }
+            level = next
+        }
+        return found
+    }
+
+    static var displays: [AXUIElement] { find("mc.display", in: owners) }
+    static var isOpen: Bool { !displays.isEmpty }
+
+    static func toggle() {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        p.arguments = ["-a", "Mission Control"]
+        try? p.run()
+    }
+
+    static func wait(until cond: () -> Bool, seconds: Double) async -> Bool {
+        for _ in 0..<Int(seconds * 10) {
+            if cond() { return true }
+            await sleep(0.1)
+        }
+        return cond()
+    }
+
+    /// Open Mission Control, run `body` with the group for the display at
+    /// `screen` (global coordinates, origin top-left), and close it again.
+    /// Returns an error message, or nil.
+    static func withDisplay(_ screen: CGRect, desktops: Int, _ body: (AXUIElement) -> String?) async -> String? {
+        if !isOpen { toggle() }
+        guard await wait(until: { isOpen }, seconds: 3) else { return "Mission Control didn't open" }
+        await sleep(0.4)
+        let group = displays.first { frame($0).map { Placement.sameArea($0, screen) } ?? false }
+        let error: String?
+        if let group {
+            // Never act on a row that doesn't look like this display's.
+            let shown = find("mc.spaces.list", in: [group]).first.map {
+                children($0).filter { axString($0, kAXRoleAttribute) == kAXButtonRole }.count
+            } ?? -1
+            error = shown == desktops ? body(group)
+                : "Mission Control shows \(shown) desktops for that display, expected \(desktops); did nothing"
+        } else {
+            error = "couldn't find that display in Mission Control"
+        }
+        await sleep(0.6)
+        if isOpen { toggle() }
+        _ = await wait(until: { !isOpen }, seconds: 3)
+        await sleep(0.3)
+        return error
+    }
+
+    /// Press "Add Desktop" (the +) for the display at `screen`.
+    static func addDesktop(on screen: CGRect, desktops: Int) async -> String? {
+        await withDisplay(screen, desktops: desktops) { group in
+            guard let add = find("mc.spaces.add", in: [group]).first else { return "couldn't find the Add Desktop button" }
+            return AXUIElementPerformAction(add, kAXPressAction as CFString) == .success ? nil : "the Add Desktop button didn't respond"
+        }
+    }
+
+    /// Remove desktop `number` (counted from 1 on its display) of the display at `screen`.
+    static func removeDesktop(_ number: Int, on screen: CGRect, desktops: Int) async -> String? {
+        await withDisplay(screen, desktops: desktops) { group in
+            guard let list = find("mc.spaces.list", in: [group]).first else { return "couldn't find the row of desktops" }
+            let buttons = children(list).filter { axString($0, kAXRoleAttribute) == kAXButtonRole }
+            guard buttons.indices.contains(number - 1) else { return "Mission Control shows \(buttons.count) desktops, not \(number)" }
+            return AXUIElementPerformAction(buttons[number - 1], "AXRemoveDesktop" as CFString) == .success
+                ? nil : "the desktop didn't accept Remove"
+        }
+    }
+
+    static func actions(_ e: AXUIElement) -> [String] {
+        var names: CFArray?
+        AXUIElementCopyActionNames(e, &names)
+        return names as? [String] ?? []
+    }
+
+    /// For development: writes Mission Control's parts (while it is open) to a file.
+    static func dump(to path: String) {
+        var lines: [String] = []
+        func walk(_ e: AXUIElement, _ depth: Int) {
+            guard depth < 6 else { return }
+            let f = frame(e).map { "\(Int($0.minX)),\(Int($0.minY)) \(Int($0.width))x\(Int($0.height))" } ?? ""
+            lines.append(String(repeating: "  ", count: depth)
+                + [axString(e, kAXRoleAttribute), axString(e, kAXIdentifierAttribute),
+                   axString(e, kAXTitleAttribute), axString(e, kAXDescriptionAttribute)]
+                    .map { $0 ?? "-" }.joined(separator: " | ") + " | " + f + " | " + actions(e).joined(separator: ","))
+            for c in children(e) where axString(c, kAXRoleAttribute) != "AXDockItem" { walk(c, depth + 1) }
+        }
+        owners.forEach { walk($0, 0) }
+        try? lines.joined(separator: "\n").write(toFile: path, atomically: true, encoding: .utf8)
+    }
 }
 
 // MARK: - Input simulation
@@ -242,7 +374,7 @@ let savePath = NSHomeDirectory() + "/.spaces-memory.json"
 // MARK: - App
 
 @main
-final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     static func main() {
         // `SpacesMemory --render-overview out.png` draws the README image from sample data and exits.
         if let i = CommandLine.arguments.firstIndex(of: "--render-overview"), i + 1 < CommandLine.arguments.count {
@@ -263,8 +395,13 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var busy = false
     var observers: [pid_t: AXObserver] = [:]
     let model = Model()
-    var popover: NSPopover!
+    var panel: DropPanel!
     var clickMonitor: Any?
+    var keyMonitor: Any?
+    /// Where the panel's top-left corner goes, under the menu bar icon.
+    var panelAnchor = CGPoint.zero
+    /// A menu (right-click menu, ⚙ menu…) is open; the panel must stay open under it.
+    var menuOpen = false
     var lastSummary = ""
 
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -280,12 +417,8 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         statusItem.button?.title = "◫"
         statusItem.button?.target = self
         statusItem.button?.action = #selector(togglePanel)
-        popover = NSPopover()
-        popover.behavior = .transient
-        popover.delegate = self
-        let host = NSHostingController(rootView: PanelView(model: model, app: self))
-        host.sizingOptions = .preferredContentSize
-        popover.contentViewController = host
+        panel = DropPanel(content: PanelView(model: model, app: self))
+        panel.delegate = self
 
         if !AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) {
             Log.write("waiting for Accessibility permission")
@@ -294,16 +427,34 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let nc = NSWorkspace.shared.notificationCenter
         nc.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
-            if !self.busy { self.popover.performClose(nil) }
+            if !self.busy { self.closePanel("switched desktop") }
             self.refresh(); self.updateTitle()
         }
         nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] n in
             if let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication { self?.observe(app) }
         }
+        // Opening a right-click menu can briefly make the app inactive, so
+        // close only if it is still inactive a moment later.
         NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.popover.performClose(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                if !NSApp.isActive { self?.closePanel("another app became active") }
+            }
+        }
+        NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.menuOpen = true
+        }
+        NotificationCenter.default.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.menuOpen = false
         }
         NSWorkspace.shared.runningApplications.forEach(observe)
+        // For development: `swift Tools/debug.swift dump-mission-control <file>` asks the running app
+        // to write Mission Control's parts to a file (open Mission Control first). Nothing else can be asked this way.
+        DistributedNotificationCenter.default().addObserver(forName: .init("local.spaces-memory.debug"), object: nil, queue: .main) { n in
+            guard let parts = (n.object as? String)?.split(separator: " ", maxSplits: 1), parts.count == 2,
+                  parts[0] == "dump-mission-control", parts[1].hasPrefix("/") else { return }
+            let path = String(parts[1])
+            MissionControl.dump(to: path)
+        }
         Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.refresh() }
         refresh()
         updateTitle()
@@ -379,6 +530,27 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         if from == target { return true }
 
+        // With a second display there is a simpler way: put the window on the
+        // other display, switch this one to `target`, and put it back.
+        let displays = Spaces.displays()
+        if let setFrame = t.setFrame, displays.count > 1, let here = displays.first, let f = t.frame() {
+            let other = displays[1]
+            setFrame(Placement.frame(f, from: here.visible, to: other.visible))
+            await sleep(0.3)
+            guard Spaces.spaceID(of: t.id) == other.layout.currentSpaceID else {
+                setFrame(f)
+                done(from, "FAILED, couldn't put it on the other display for a moment"); return false
+            }
+            await go(to: target)
+            setFrame(f)
+            await sleep(0.3)
+            let at = Spaces.number(of: t.id, in: Spaces.layout())
+            let ok = at == target
+            done(from, ok ? "ok (via the other display)"
+                 : "FAILED via the other display, window is " + (at.map { "on desktop \($0)" } ?? "still on the other display"))
+            return ok
+        }
+
         t.raise()
         await sleep(0.35)
         guard let f = t.frame() else { done(from, "skipped, no window frame"); return false }
@@ -400,8 +572,10 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         Input.mouse(.leftMouseUp, CGPoint(x: p.x + 2, y: p.y))
         await sleep(0.2)
         CGWarpMouseCursorPosition(mouseBack)
-        let ok = Spaces.number(of: t.id, in: Spaces.layout()) == target
-        done(from, ok ? "ok" : "FAILED")
+        let after = Spaces.layout()
+        let at = Spaces.number(of: t.id, in: after)
+        let ok = at == target
+        done(from, ok ? "ok" : "FAILED, window is on desktop \(at.map(String.init) ?? "?"), showing desktop \(after.currentNumber.map(String.init) ?? "?")")
         return ok
     }
 
@@ -466,7 +640,7 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func restore(manual: Bool = false) {
         guard !busy, AXIsProcessTrusted() else { return }
         busy = true
-        popover.performClose(nil)
+        hidePanel()
         Log.write("restore (\(manual ? "button" : "after login"))")
         Task { @MainActor in
             let layout = Spaces.layout()
@@ -614,26 +788,39 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                                        title: r.title, pinned: true, note: "not open", kind: .missing))
                 }
                 let place = Place(display: d.id, spaceID: sid, number: index + 1, key: desk.key)
-                sections.append(DesktopSection(
+                var section = DesktopSection(
                     id: "\(sid)", place: place, isMain: d.isMain, name: mem.store.desktopNames[desk.key],
                     title: title[sid] ?? "Desktop \(index + 1)",
                     displayHeader: multi && index == 0 ? d.name + (d.isMain ? " (main display)" : "") : nil,
                     isCurrent: d.layout.currentSpaceID == sid,
-                    rows: rows, unreadApps: (unread[sid] ?? []).sorted()))
+                    rows: rows, unreadApps: (unread[sid] ?? []).sorted())
+                section.canRemove = d.layout.count > 1 && windowCount(onSpace: sid) == 0
+                sections.append(section)
             }
         }
-        // Pins whose desktop was removed: listed so they can be forgotten or moved.
-        let orphans = rules.indices.filter { ruleSpace[$0] == nil }.map { i in
-            WinRow(id: "o-\(i)", windowID: nil, ruleIndex: i, bundle: rules[i].app, appName: rules[i].appName,
-                   title: rules[i].isAppWide ? "All \(rules[i].appName) windows" : rules[i].title,
-                   pinned: true, note: "desktop removed", kind: .missing)
+        // Pins whose desktop was removed, one section per removed desktop, so
+        // it can be recreated, its pins given to another desktop, or forgotten.
+        var goneKeys: [String] = []
+        for i in rules.indices where ruleSpace[i] == nil {
+            let k = rules[i].desktop ?? "?"
+            if !goneKeys.contains(k) { goneKeys.append(k) }
         }
-        if !orphans.isEmpty {
-            sections.append(DesktopSection(id: "gone", place: nil, isMain: false, name: nil,
-                                           title: "Desktop no longer exists", displayHeader: multi ? "" : nil,
-                                           isCurrent: false, rows: orphans, unreadApps: []))
+        for (gi, k) in goneKeys.enumerated() {
+            let rows = rules.indices.filter { ruleSpace[$0] == nil && (rules[$0].desktop ?? "?") == k }.map { i in
+                WinRow(id: "o-\(i)", windowID: nil, ruleIndex: i, bundle: rules[i].app, appName: rules[i].appName,
+                       title: rules[i].isAppWide ? "All \(rules[i].appName) windows" : rules[i].title,
+                       pinned: true, note: nil, kind: .missing)
+            }
+            let name = mem.store.desktopNames[k]
+            var section = DesktopSection(id: "gone-\(k)", place: nil, isMain: false, name: name,
+                                         title: name ?? (k == "main" ? "First desktop" : "Desktop \(k.prefix(4))"),
+                                         displayHeader: gi == 0 ? "Removed desktops" : nil,
+                                         isCurrent: false, rows: rows, unreadApps: [])
+            section.goneKey = k
+            sections.append(section)
         }
         model.sections = sections
+        model.displays = displays.map { DisplayInfo(id: $0.id, name: $0.name, isMain: $0.isMain) }
     }
 
     /// Windows can be carried between desktops of the main display (⌃← / ⌃→),
@@ -674,7 +861,7 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
               let dstLayout = displays.first(where: { $0.id == dst.display })?.layout else { return }
         mem.pin(w.key, appName: w.appName, to: dst.number, in: dstLayout)
         save()
-        popover.performClose(nil)
+        hidePanel()
         busy = true
         Task { @MainActor in
             let ok = await carryAll({ $0.id == id }, from: src, to: dst, reason: "dragged in panel").failed == 0
@@ -687,13 +874,10 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// Move every window on desktop `src` (and its pins) to desktop `dst`.
     func moveAll(from src: Place, to dst: Place) {
         guard !busy, canMove(from: src, to: dst) else { return }
-        popover.performClose(nil)
+        hidePanel()
         busy = true
-        Log.write("move all windows from \(src.key.prefix(4)) to \(dst.key.prefix(4))")
         Task { @MainActor in
-            let (moved, failed) = await carryAll({ _ in true }, from: src, to: dst, reason: "move all")
-            let pins = mem.movePins(from: src.key, to: dst.key, number: dst.number)
-            save()
+            let (moved, failed, pins) = await moveEverything(from: src, to: dst)
             busy = false
             refresh(); updateTitle()
             if failed > 0 || moved + pins == 0 {
@@ -703,10 +887,81 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
+    func moveEverything(from src: Place, to dst: Place) async -> (moved: Int, failed: Int, pins: Int) {
+        Log.write("move all windows from \(src.key.prefix(4)) to \(dst.key.prefix(4))")
+        let (moved, failed) = await carryAll({ _ in true }, from: src, to: dst, reason: "move all")
+        let pins = mem.movePins(from: src.key, to: dst.key, number: dst.number)
+        save()
+        return (moved, failed, pins)
+    }
+
+    /// App windows on a desktop (any window big enough to matter, titled or not).
+    func windowCount(onSpace sid: Int) -> Int {
+        let all = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        return all.filter { info in
+            guard (info[kCGWindowLayer as String] as? Int) == 0, let n = info[kCGWindowNumber as String] as? Int,
+                  let b = info[kCGWindowBounds as String] as? [String: Double], (b["Height"] ?? 0) > 50,
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid != getpid(),
+                  NSRunningApplication(processIdentifier: pid)?.activationPolicy == .regular else { return false }
+            return Spaces.spaceID(of: CGWindowID(n)) == sid
+        }.count
+    }
+
+    /// Remove an empty desktop through Mission Control. Refuses if it has
+    /// windows or is the only desktop on its display. Mission Control won't
+    /// remove the desktop a display is showing, so the display first switches
+    /// to `showInstead` (if given) or the desktop next to it.
+    func removeDesktop(_ p: Place, showInstead: Int? = nil) async -> String? {
+        guard let d = Spaces.displays().first(where: { $0.id == p.display }),
+              let n = d.layout.number(ofSpace: p.spaceID) else { return "that desktop no longer exists" }
+        guard d.layout.count > 1 else { return "it is the only desktop on that display" }
+        let left = windowCount(onSpace: p.spaceID)
+        guard left == 0 else { return "it still has \(left) window(s)" }
+        if d.layout.currentSpaceID == p.spaceID {
+            let other = [showInstead, d.layout.spaceID(of: n - 1), d.layout.spaceID(of: n + 1)]
+                .compactMap { $0 }.first { $0 != p.spaceID && d.layout.number(ofSpace: $0) != nil }
+            if let other, let place = Spaces.place(ofSpace: other, in: Spaces.displays())?.1 {
+                let pointer = CGEvent(source: nil)?.location
+                await show(place)
+                if let pointer { Input.mouse(.mouseMoved, pointer) }
+            }
+        }
+        guard let now = Spaces.displays().first(where: { $0.id == p.display }),
+              now.layout.number(ofSpace: p.spaceID) == n else { return "the desktops changed; did nothing" }
+        let error = await MissionControl.removeDesktop(n, on: now.frame, desktops: now.layout.count)
+        let gone = await MissionControl.wait(until: {
+            Spaces.displays().first { $0.id == p.display }?.layout.number(ofKey: p.key) == nil
+        }, seconds: 6)
+        if gone {
+            Log.write("removed desktop \(n) (\(p.key.prefix(4))) on \(d.isMain ? "the main display" : d.name)")
+            mem.store.desktopNames[p.key] = nil
+            save()
+            return nil
+        }
+        return error ?? "it was still there afterwards"
+    }
+
+    /// From the panel: remove an empty desktop.
+    func removeDesktopNow(_ p: Place) {
+        guard !busy else { return }
+        hidePanel()
+        busy = true
+        Task { @MainActor in
+            await sleep(0.15)
+            let error = await removeDesktop(p)
+            busy = false
+            refresh(); updateTitle()
+            if let error {
+                Log.write("could not remove desktop \(p.key.prefix(4)): \(error)")
+                notify("Couldn't remove that desktop: \(error).")
+            }
+        }
+    }
+
     /// Move every window of an app on desktop `src` (and their pins there) to desktop `dst`.
     func moveApp(_ bundle: String, appName: String, from src: Place, to dst: Place) {
         guard !busy, canMove(from: src, to: dst) else { return }
-        popover.performClose(nil)
+        hidePanel()
         busy = true
         Log.write("move all \(appName) windows from \(src.key.prefix(4)) to \(dst.key.prefix(4))")
         Task { @MainActor in
@@ -717,6 +972,86 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             refresh(); updateTitle()
             if failed > 0 { notify("Moved \(moved) \(appName) window(s); \(failed) could not be moved (see the log).") }
         }
+    }
+
+    /// Add a desktop at the end of a display, then move everything on desktop
+    /// `src` there: its windows, its pins and its name.
+    func moveAllToNewDesktop(from src: Place, display: String) {
+        guard !busy, let d = Spaces.displays().first(where: { $0.id == display }) else { return }
+        hidePanel()
+        busy = true
+        let srcWasShowing = Spaces.displays().first { $0.id == src.display }?.layout.currentSpaceID
+        Task { @MainActor in
+            await sleep(0.15)   // let the panel close first
+            guard let dst = await addDesktop(on: d) else { busy = false; return }
+            if let name = mem.store.desktopNames[src.key] {
+                mem.store.desktopNames[dst.key] = name
+                mem.store.desktopNames[src.key] = nil
+            }
+            save()
+            let (moved, failed, _) = await moveEverything(from: src, to: dst)
+            // The old desktop is empty now: remove it.
+            // If it is the only desktop on its display, it stays, without its name.
+            var removeError: String?
+            let alone = (Spaces.displays().first { $0.id == src.display }?.layout.count ?? 0) <= 1
+            if failed == 0 && !alone { removeError = await removeDesktop(src, showInstead: srcWasShowing) }
+            busy = false
+            refresh(); updateTitle()
+            if failed > 0 {
+                notify("Moved \(moved) window(s) to the new desktop; \(failed) could not be moved, so the old desktop was kept. Details are in the log.")
+            } else if let removeError {
+                Log.write("could not remove the old desktop \(src.key.prefix(4)): \(removeError)")
+                notify("Moved everything to the new desktop, but couldn't remove the old one: \(removeError).")
+            }
+        }
+    }
+
+    /// Add a desktop at the end of display `d`. Tells you (and returns nil) if that fails.
+    func addDesktop(on d: Display) async -> Place? {
+        let before = Set(d.layout.desktops.map(\.key))
+        let error = await MissionControl.addDesktop(on: d.frame, desktops: d.layout.count)
+        var dst: Place?
+        if error == nil {
+            _ = await MissionControl.wait(until: {
+                guard let now = Spaces.displays().first(where: { $0.id == d.id }),
+                      let i = now.layout.desktops.lastIndex(where: { !before.contains($0.key) }) else { return false }
+                let desk = now.layout.desktops[i]
+                dst = Place(display: d.id, spaceID: desk.spaceID, number: i + 1, key: desk.key)
+                return true
+            }, seconds: 8)
+        }
+        guard let dst else {
+            Log.write("could not add a desktop: \(error ?? "no new desktop appeared")")
+            notify("Couldn't add a desktop (\(error ?? "no new desktop appeared")). Details are in the log.")
+            return nil
+        }
+        Log.write("added desktop \(dst.number) (\(dst.key.prefix(4))) on \(d.isMain ? "the main display" : d.name)")
+        return dst
+    }
+
+    /// A desktop that was removed: add a new one on `display`, give it the old
+    /// one's name and pins, and restore, so its windows go there.
+    func recreate(_ oldKey: String, on display: String) {
+        guard !busy, let d = Spaces.displays().first(where: { $0.id == display }) else { return }
+        hidePanel()
+        busy = true
+        Task { @MainActor in
+            await sleep(0.15)
+            guard let dst = await addDesktop(on: d) else { busy = false; return }
+            reassign(oldKey, to: dst, takeName: true)
+        }
+    }
+
+    /// Point the pins (and, if `takeName`, the name) of a removed desktop at
+    /// another desktop, then restore so the windows go there.
+    func reassign(_ oldKey: String, to dst: Place, takeName: Bool) {
+        let n = mem.movePins(from: oldKey, to: dst.key, number: dst.number)
+        if takeName, let name = mem.store.desktopNames[oldKey] { mem.store.desktopNames[dst.key] = name }
+        mem.store.desktopNames[oldKey] = nil
+        save()
+        Log.write("pins of removed desktop \(oldKey.prefix(4)) (\(n)) now point to \(dst.key.prefix(4))")
+        busy = false
+        if Spaces.displays().first?.id == dst.display { restore(manual: true) } else { reloadModel() }
     }
 
     /// Carry the windows on desktop `src` that pass `which` to desktop `dst`. You end up on `dst`.
@@ -742,6 +1077,7 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                   let to = displays.first(where: { $0.id == dst.display }) {
             // To another display: show both desktops, then put each window onto the other display.
             let pointer = CGEvent(source: nil)?.location
+            let wasShowing = from.layout.currentSpaceID
             let shown = await show(dst)
             let shownSrc = await show(src)
             if shown && shownSrc {
@@ -750,6 +1086,10 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
             } else {
                 failed = max(windowsOnSource().count, 1)
+            }
+            // Put the source display back on the desktop it was showing.
+            if wasShowing != src.spaceID, let back = Spaces.place(ofSpace: wasShowing, in: Spaces.displays())?.1 {
+                await show(back)
             }
             if let pointer { Input.mouse(.mouseMoved, pointer) }
         }
@@ -768,7 +1108,7 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     /// Switch to a desktop (from clicking its name in the panel).
     func goTo(_ p: Place) {
-        popover.performClose(nil)
+        hidePanel()
         guard !busy else { return }
         busy = true
         Task { @MainActor in
@@ -788,7 +1128,7 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func fixSettings() {
-        popover.performClose(nil)
+        hidePanel()
         let alert = NSAlert()
         alert.messageText = "Stop macOS from shuffling Spaces?"
         alert.informativeText = """
@@ -808,12 +1148,12 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func editRules() {
         save()
-        popover.performClose(nil)
+        hidePanel()
         NSWorkspace.shared.open(URL(fileURLWithPath: savePath))
     }
 
     func openLog() {
-        popover.performClose(nil)
+        hidePanel()
         if !FileManager.default.fileExists(atPath: Log.url.path) { Log.write("log created") }
         NSWorkspace.shared.open(Log.url)
     }
@@ -823,7 +1163,7 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func notify(_ text: String) {
-        popover?.performClose(nil)
+        hidePanel()
         let alert = NSAlert()
         alert.messageText = "Spaces Memory"
         alert.informativeText = text
@@ -835,7 +1175,7 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // MARK: self-test (checks moving works on this Mac, using a window of its own)
 
     func selfTest() {
-        popover.performClose(nil)
+        hidePanel()
         guard !busy, AXIsProcessTrusted() else { return }
         let layout = Spaces.layout()
         guard let start = layout.currentNumber, layout.count >= 2 else {
@@ -887,27 +1227,102 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    // MARK: popover
+    // MARK: panel
+    //
+    // The panel is a non-activating window, not a popover: macOS often refuses
+    // to make a menu bar app active, and then the first click in a popover
+    // activates the app, which dismisses the right-click menu it just opened.
+    // A non-activating panel takes clicks, menus and typing without that.
 
     @objc func togglePanel() {
-        if popover.isShown { popover.performClose(nil); return }
+        if panel.isVisible { hidePanel(); return }
         reloadModel()
-        if let b = statusItem.button {
-            popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
-            NSApp.activate()
-        }
-    }
+        guard let b = statusItem.button, let bw = b.window else { return }
+        let icon = bw.convertToScreen(b.convert(b.bounds, to: nil))
+        let screen = bw.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? .zero
+        panel.fit()
+        let w = panel.frame.width
+        let x = min(max(icon.midX - w / 2, screen.minX + 8), screen.maxX - w - 8)
+        panelAnchor = CGPoint(x: x, y: icon.minY - 6)
+        panel.setFrameTopLeftPoint(panelAnchor)
+        panel.makeKeyAndOrderFront(nil)
 
-    // A menu bar app's popover doesn't always close when you click another app
-    // or the desktop, so close it on any click outside the app.
-    func popoverDidShow(_ notification: Notification) {
+        // Close on any click outside the app (clicks in the panel are this app's
+        // and don't reach this monitor), and on Escape.
         clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
-            self?.popover.performClose(nil)
+            let p = NSEvent.mouseLocation
+            if NSApp.windows.contains(where: { $0.isVisible && $0.frame.contains(p) }) { return }
+            self?.closePanel("clicked outside it")
+        }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            if e.keyCode == 53, self?.panel.isVisible == true, NSApp.keyWindow == self?.panel {
+                self?.hidePanel(); return nil
+            }
+            return e
         }
     }
 
-    func popoverDidClose(_ notification: Notification) {
+    /// Keep the panel's top edge under the menu bar icon as its content grows or shrinks.
+    func windowDidResize(_ n: Notification) {
+        if panel.isVisible { panel.setFrameTopLeftPoint(panelAnchor) }
+    }
+
+    /// Close the panel if it's open, writing why to the log.
+    func closePanel(_ why: String) {
+        guard panel?.isVisible == true else { return }
+        if menuOpen { return }
+        Log.write("panel closed: \(why)")
+        hidePanel()
+    }
+
+    func hidePanel() {
+        guard let panel, panel.isVisible else { return }
+        panel.orderOut(nil)
         if let m = clickMonitor { NSEvent.removeMonitor(m); clickMonitor = nil }
+        if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
+    }
+}
+
+/// The drop-down panel under the menu bar icon: a borderless, non-activating
+/// window with the menu's translucent background.
+final class DropPanel: NSPanel {
+    init<V: View>(content: V) {
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 360, height: 200),
+                   styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
+                   backing: .buffered, defer: true)
+        isFloatingPanel = true
+        level = .popUpMenu
+        hidesOnDeactivate = false
+        collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient]
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        isReleasedWhenClosed = false
+
+        let bg = NSVisualEffectView()
+        bg.material = .popover
+        bg.state = .active
+        bg.wantsLayer = true
+        bg.layer?.cornerRadius = 10
+        bg.layer?.masksToBounds = true
+        let host = NSHostingView(rootView: content)
+        host.translatesAutoresizingMaskIntoConstraints = false
+        bg.addSubview(host)
+        NSLayoutConstraint.activate([
+            host.leadingAnchor.constraint(equalTo: bg.leadingAnchor),
+            host.trailingAnchor.constraint(equalTo: bg.trailingAnchor),
+            host.topAnchor.constraint(equalTo: bg.topAnchor),
+            host.bottomAnchor.constraint(equalTo: bg.bottomAnchor),
+        ])
+        contentView = bg
+    }
+
+    override var canBecomeKey: Bool { true }
+
+    /// Size the window to its content.
+    func fit() {
+        contentView?.layoutSubtreeIfNeeded()
+        if let size = contentView?.fittingSize, size.width > 0 { setContentSize(size) }
     }
 }
 
@@ -939,10 +1354,19 @@ struct DesktopSection: Identifiable {
     let unreadApps: [String]
     var number: Int { place?.number ?? 0 }
     var hasWindows: Bool { rows.contains { $0.windowID != nil } || !unreadApps.isEmpty }
+    var canRemove = false     // empty, and not the only desktop on its display
+    var goneKey: String?      // for a removed desktop: its key
+}
+
+struct DisplayInfo: Identifiable {
+    let id: String
+    let name: String
+    let isMain: Bool
 }
 
 final class Model: ObservableObject {
     @Published var sections: [DesktopSection] = []
+    @Published var displays: [DisplayInfo] = []
     @Published var trusted = true
     @Published var enforce = true
     @Published var loginEnabled = false
@@ -990,6 +1414,12 @@ struct PanelView: View {
     }
 
     // One desktop: clickable name header, then its windows. The whole block is a drop target.
+    /// Displays where a new desktop can be added for the windows of `s`.
+    func newDesktopTargets(for s: DesktopSection) -> [DisplayInfo] {
+        guard let p = s.place else { return [] }
+        return model.displays.filter { $0.id != p.display || $0.isMain }
+    }
+
     /// Desktops the windows of `s` can be moved to.
     func targets(for s: DesktopSection) -> [DesktopSection] {
         model.sections.filter { app.canMove(from: s.place, to: $0.place) }
@@ -1015,7 +1445,7 @@ struct PanelView: View {
                 } else {
                     // Clicking the number/name (anywhere left of the pencil) switches to that desktop.
                     HStack(spacing: 6) {
-                        Text(s.place == nil ? s.title : s.name ?? "Desktop \(s.number)")
+                        Text(s.place == nil ? s.title + " (removed)" : s.name ?? "Desktop \(s.number)")
                             .font(.system(size: 12, weight: .semibold))
                         Spacer()
                         if s.isCurrent {
@@ -1027,11 +1457,47 @@ struct PanelView: View {
                     .help(s.place == nil ? "Pins for a desktop that was removed"
                           : s.isCurrent ? "This desktop is showing" : "Go to this desktop")
                 }
-                if s.hasWindows && !targets(for: s).isEmpty, let p = s.place {
+                if let k = s.goneKey {
+                    Menu {
+                        Section("Recreate it, and move its windows there") {
+                            ForEach(model.displays) { d in
+                                Button("As a new desktop on \(model.displays.count > 1 ? d.name : "this display")") {
+                                    app.recreate(k, on: d.id)
+                                }
+                            }
+                        }
+                        Section("Move its pins to") {
+                            ForEach(model.sections.filter { $0.place != nil }) { t in
+                                Button(t.title) { if let p = t.place { app.reassign(k, to: p, takeName: false) } }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.uturn.backward.circle").foregroundStyle(.secondary)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("Recreate this desktop, or give its pins to another desktop")
+                }
+                if s.canRemove, !s.hasWindows, let p = s.place {
+                    Button { app.removeDesktopNow(p) } label: {
+                        Image(systemName: "trash").foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Remove this empty desktop")
+                }
+                if s.hasWindows, let p = s.place {
                     Menu {
                         Section("Move all windows to") {
                             ForEach(targets(for: s)) { t in
                                 Button(t.title) { if let tp = t.place { app.moveAll(from: p, to: tp) } }
+                            }
+                        }
+                        Section("Move this desktop to") {
+                            ForEach(newDesktopTargets(for: s)) { d in
+                                Button("A new desktop on \(model.displays.count > 1 ? d.name : "this display")") {
+                                    app.moveAllToNewDesktop(from: p, display: d.id)
+                                }
                             }
                         }
                     } label: {

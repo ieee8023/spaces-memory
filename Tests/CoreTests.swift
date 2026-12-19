@@ -394,6 +394,18 @@ func testPlacementKeepsOffsetAndFits() {
     check(laptop.contains(big), "inside the target display: \(big)")
 }
 
+/// The bug that removed desktops on the wrong display: the laptop sits right
+/// below the monitor, so their rectangles share an edge. That must not match.
+func testDisplaysThatTouchDontMatch() {
+    let monitor = CGRect(x: 0, y: 0, width: 3360, height: 1890)
+    let laptop = CGRect(x: 0, y: 1890, width: 1800, height: 1169)
+    check(!Placement.sameArea(monitor, laptop), "touching displays are different displays")
+    check(!Placement.sameArea(laptop, monitor), "either way round")
+    check(Placement.sameArea(laptop, laptop), "a display matches itself")
+    check(Placement.sameArea(CGRect(x: 0, y: 1890, width: 1800, height: 1131), laptop), "nearly the same area matches")
+    check(!Placement.sameArea(CGRect(x: 0, y: 0, width: 1800, height: 1169), monitor), "a smaller display inside a bigger one doesn't")
+}
+
 func testLogLine() {
     let s = LogLine.move(reason: "restore", app: "Code", title: String(repeating: "x", count: 200), from: 3, to: 5, result: "ok")
     check(s.hasPrefix("move [restore] Code \""), "log line format")
@@ -439,6 +451,7 @@ struct Runner {
             ("remember includes other displays", testRememberIncludesOtherDisplays),
             ("move pins to another desktop", testMovePinsToAnotherDesktop),
             ("placement keeps offset and fits", testPlacementKeepsOffsetAndFits),
+            ("displays that touch don't match", testDisplaysThatTouchDontMatch),
             ("log line", testLogLine),
         ]
         for (name, t) in tests {

@@ -16,7 +16,8 @@ It is a small Swift app that uses only Apple's own frameworks, with no Hammerspo
 - **Restores your layout after a restart.** After you log in, it moves pinned windows back to their desktops (about 45 seconds after login and again at 2 minutes, while apps finish reopening). You can also click **Restore layout** at any time.
 - **Keeps new windows where they belong.** When a pinned app opens a new window on the wrong desktop, it is moved to its desktop.
 - **Moves all of an app's windows.** Right-click one of them and choose **Move all *App* windows here to…**.
-- **Moves a whole desktop.** Click the ⇥ icon next to a desktop's name and choose **Move all windows to…**. Its windows and pins go to the other desktop.
+- **Moves a whole desktop.** Click the ⇥ icon next to a desktop's name and choose **Move all windows to…**. Its windows and pins go to the other desktop. Or choose **Move this desktop to → A new desktop on…**: the app adds a desktop at the end of that display (it opens Mission Control and presses its + button), then moves the windows, the pins and the desktop's name there, and removes the old desktop once it is empty.
+- **Removes empty desktops.** An empty desktop has a trash icon next to its name (unless it is the only one on its display).
 - **Works with more than one display.** The desktops of each display are listed under its name. When you plug in a monitor that becomes the main display, the desktops that stay on the laptop are listed under the laptop's display, not lost. You can move their windows to the monitor one by one or all at once.
 - **Names desktops.** Click the pencil next to a desktop to rename it. Click the name itself to go to that desktop. Names and pins stay with their desktop when you add, remove or reorder desktops.
 - **Turns off the settings that shuffle Spaces.** ⚙ → *Stop macOS from shuffling Spaces…* turns off "Automatically rearrange Spaces based on most recent use" and "When switching to an application, switch to a Space with open windows" (it asks first).
@@ -103,6 +104,8 @@ Quit from ⚙ → *Quit Spaces Memory*, run `security delete-keychain ~/Library/
 - `Sources/SpacesMemory.swift`: the app: reading and moving windows, the menu bar panel.
 - `Tests/CoreTests.swift`: tests for the logic, run by every build (no test framework needed).
 - `build.sh`: runs the tests, then builds and installs the app.
+- `Tools/debug.swift`: asks the running app to write Mission Control's parts to a file, for development (`swift Tools/debug.swift dump-mission-control /tmp/mc.txt` while Mission Control is open).
+- `Tools/make-icon.swift`: draws the app icon (`swift Tools/make-icon.swift icon.png` for a 1024×1024 PNG).
 - `docs/overview.png`: the image above, drawn from the app's own panel with sample data (`SpacesMemory --render-overview docs/overview.png`).
 
 ## License

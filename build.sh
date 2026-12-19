@@ -21,7 +21,15 @@ build/core-tests
 
 APP=build/SpacesMemory.app
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+# The icon is drawn by Tools/make-icon.swift; redrawn only when that changes.
+if [ ! -f build/AppIcon.icns ] || [ Tools/make-icon.swift -nt build/AppIcon.icns ]; then
+  echo "Drawing the icon…"
+  rm -rf build/AppIcon.iconset
+  swift Tools/make-icon.swift build/AppIcon.iconset
+  iconutil -c icns build/AppIcon.iconset -o build/AppIcon.icns
+fi
+cp build/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 swiftc -O -swift-version 5 -parse-as-library Sources/Core.swift Sources/SpacesMemory.swift -o "$APP/Contents/MacOS/SpacesMemory"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -30,6 +38,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key><string>local.spaces-memory</string>
   <key>CFBundleName</key><string>Spaces Memory</string>
   <key>CFBundleExecutable</key><string>SpacesMemory</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.2</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
